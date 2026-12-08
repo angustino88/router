@@ -1,24 +1,26 @@
 # Tenant Resolver
 
-Định tuyến user/agent tới backend của từng phòng ban:
-- API `by-id-token` / `by-agent-id`
-- trang admin `/admin/`
-- sync user/agent từ core backend bằng long-poll (`/internal/changes`, wait=30)
-- tài liệu OpenAPI tự sinh cho Apidog: `tenant-resolver openapi` hoặc `GET /openapi.json`
+Routes users and agents to the backend of their department:
+- routing API: `POST /routing/resolve/user` (Microsoft id_token) and `POST /routing/resolve/agent`
+- admin page `/admin/` and admin API `/admin/api/*`
+- user/agent sync from each core backend by long-poll (`/internal/changes`, wait=30), with **one sync token per backend**
+- generated OpenAPI document for Apidog: `tenant-resolver openapi` or `GET /openapi.json`
 
-Thêm backend trên admin (kèm URL) là nginx tự cập nhật. Thay thế bản Django + Celery + Redis.
+Add a backend on the admin page (with its URL) and nginx picks it up by itself. Replaces the Django + Celery + Redis version.
 
 ```bash
-cp .env.example .env            # sửa ADMIN_PASSWORD, DATABASE_URL…
+cp .env.example .env                                   # set ADMIN_PASSWORD, DATABASE_URL...
 docker compose up -d --build
 # http://localhost:8080/admin/
+docker compose run --rm --no-deps -v ./secrets/sync-tokens:/out \
+    tenant_resolver sync-token create <prefix_key> --dir /out   # sync token for one backend
 ```
 
-| Thư mục | Nội dung |
+| Directory | Contents |
 |---|---|
-| `src/` | code Rust, mỗi thư mục là một tính năng (`routing`, `admin`, `jobs`, `nginx`, `db`, `http`) |
-| `api-contracts-rs/` | package `api-contracts` (OpenAPI contracts), dùng bởi `src/openapi/` |
-| `deploy/` | cấu hình nginx (local, production), script tự reload nginx, chứng chỉ CA |
-| `docs/` | hướng dẫn |
+| `src/` | Rust code, one directory per feature (`routing`, `admin`, `jobs`, `nginx`, `db`, `http`, `openapi`) |
+| `api-contracts-rs/` | the `api-contracts` package (OpenAPI contracts), used by `src/openapi/` |
+| `deploy/` | nginx configuration (local, production), nginx auto-reload script, CA certificates |
+| `docs/` | documentation |
 
-Hướng dẫn đầy đủ (chạy, cấu hình, API, production): **[docs/HUONG_DAN_TRIEN_KHAI.md](docs/HUONG_DAN_TRIEN_KHAI.md)**
+Full guide (running, configuration, API, sync tokens, production): **[docs/deployment.md](docs/deployment.md)**
