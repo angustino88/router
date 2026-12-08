@@ -19,10 +19,12 @@
 //! [`Syncer::sync_all`] checks each stream against `/internal/info` and `/internal/digest` and resyncs on drift.
 //!
 //! Requests go through the internal Nginx entrypoint: `GET {NGINX_INTERNAL_BASE_URL}/t/{prefix_key}/internal/...`
-//! with `Host: {NGINX_INTERNAL_HOST_HEADER}` and `Authorization: Bearer {ROUTING_SYNC_TOKEN}`, bypassing any
-//! HTTP(S)_PROXY settings.
+//! with `Host: {NGINX_INTERNAL_HOST_HEADER}` and `Authorization: Bearer <token of that backend>`, bypassing any
+//! HTTP(S)_PROXY settings. Each backend has its own token, in `{ROUTING_SYNC_TOKENS_DIR}/{prefix_key}`; the
+//! backend stores only its SHA-256 (`ROUTING_SYNC_STATIC_TOKEN_HASHES`). `ROUTING_SYNC_TOKEN` is a shared
+//! fallback for backends without a token file.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use reqwest::{
@@ -249,7 +251,8 @@ pub struct Syncer {
     http: reqwest::Client,
     base_url: String,
     host_header: String,
-    token: Option<String>,
+    tokens_dir: Option<PathBuf>,
+    shared_token: Option<String>,
     wait: u64,
 }
 
@@ -262,17 +265,38 @@ impl Syncer {
             .read_timeout(s.backend_sync_read_timeout)
             .pool_idle_timeout(Duration::from_secs(90))
             .build()?;
-        if s.routing_sync_token.is_none() {
-            tracing::warn!("ROUTING_SYNC_TOKEN is not set: the backends will answer 401 to every sync request");
+        match (&s.routing_sync_tokens_dir, &s.routing_sync_token) {
+            (None, None) => tracing::warn!(
+                "neither ROUTING_SYNC_TOKENS_DIR nor ROUTING_SYNC_TOKEN is set: the backends will answer 401 to every sync request"
+            ),
+            (None, Some(_)) => tracing::warn!(
+                "only the shared ROUTING_SYNC_TOKEN is set: give each backend its own token (ROUTING_SYNC_TOKENS_DIR, `tenant-resolver sync-token create <prefix_key>`)"
+            ),
+            (Some(dir), _) => tracing::info!(dir = %dir, "per-backend sync tokens"),
         }
         Ok(Syncer {
             pool,
             http,
             base_url: s.nginx_internal_base_url.clone(),
             host_header: s.nginx_internal_host_header.clone(),
-            token: s.routing_sync_token.clone(),
+            tokens_dir: s.routing_sync_tokens_dir.as_ref().map(PathBuf::from),
+            shared_token: s.routing_sync_token.clone(),
             wait: s.sync_longpoll_wait,
         })
+    }
+
+    /// Bearer token for `backend`: its own file `<ROUTING_SYNC_TOKENS_DIR>/<prefix_key>`, read on every call so a
+    /// new or rotated token needs no restart, else the shared `ROUTING_SYNC_TOKEN`.
+    async fn token_for(&self, backend: &Backend) -> Option<String> {
+        if let Some(dir) = &self.tokens_dir {
+            if let Ok(text) = tokio::fs::read_to_string(dir.join(&backend.prefix_key)).await {
+                let token = text.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+        self.shared_token.clone()
     }
 
     pub fn url(&self, backend: &Backend, endpoint: &str) -> String {
@@ -290,13 +314,25 @@ impl Syncer {
         let url = self.url(backend, endpoint);
         let fail = |cause: String| task.err(format!("{endpoint} on {}: {cause}", backend.prefix_key));
         let mut req = self.http.get(&url).header(HOST, &self.host_header).query(query);
-        if let Some(t) = &self.token {
+        let token = self.token_for(backend).await;
+        if let Some(t) = &token {
             req = req.header(AUTHORIZATION, format!("Bearer {t}"));
         }
         let resp = req.send().await.map_err(|e| fail(e.to_string()))?;
         let status = resp.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return Err(fail(format!("HTTP {status}: check ROUTING_SYNC_TOKEN and the backend's sync credentials")));
+            let hint = match (&self.tokens_dir, &token) {
+                (_, None) => format!(
+                    "no token for this backend: create one with `tenant-resolver sync-token create {}`",
+                    backend.prefix_key
+                ),
+                (Some(dir), Some(_)) => format!(
+                    "check the token file {} and the backend's ROUTING_SYNC_STATIC_TOKEN_HASHES",
+                    dir.join(&backend.prefix_key).display()
+                ),
+                (None, Some(_)) => "check ROUTING_SYNC_TOKEN and the backend's ROUTING_SYNC_STATIC_TOKEN_HASHES".into(),
+            };
+            return Err(fail(format!("HTTP {status}: {hint}")));
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -499,6 +535,47 @@ impl Syncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn syncer(tokens_dir: Option<PathBuf>, shared_token: Option<&str>) -> Syncer {
+        Syncer {
+            pool: PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            http: reqwest::Client::new(),
+            base_url: String::new(),
+            host_header: String::new(),
+            tokens_dir,
+            shared_token: shared_token.map(str::to_string),
+            wait: 0,
+        }
+    }
+
+    fn backend(prefix_key: &str) -> Backend {
+        Backend {
+            id: 1,
+            prefix_key: prefix_key.into(),
+            name: prefix_key.into(),
+            is_active: true,
+            computer_sync_version: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn each_backend_gets_its_own_token() {
+        let dir = std::env::temp_dir().join(format!("sync-token-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dept_a"), "token-a\n").unwrap();
+        std::fs::write(dir.join("dept_b"), "token-b").unwrap();
+        std::fs::write(dir.join("dept_c"), "  \n").unwrap();
+
+        let s = syncer(Some(dir.clone()), Some("shared"));
+        assert_eq!(s.token_for(&backend("dept_a")).await.as_deref(), Some("token-a"));
+        assert_eq!(s.token_for(&backend("dept_b")).await.as_deref(), Some("token-b"));
+        // An empty or missing file falls back to the shared token, if any.
+        assert_eq!(s.token_for(&backend("dept_c")).await.as_deref(), Some("shared"));
+        assert_eq!(s.token_for(&backend("dept_x")).await.as_deref(), Some("shared"));
+        assert_eq!(syncer(Some(dir.clone()), None).token_for(&backend("dept_x")).await, None);
+        assert_eq!(syncer(None, Some("shared")).token_for(&backend("dept_a")).await.as_deref(), Some("shared"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()

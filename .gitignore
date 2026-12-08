@@ -4,3 +4,4 @@
 .deploy-*/
 ssl_certifactes/*.key
 *.tmp
+secrets/

@@ -54,6 +54,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: cli::BackendCmd,
     },
+    /// Generate the routing-sync token of a backend, or print the hash of one; needs no database.
+    SyncToken {
+        #[command(subcommand)]
+        cmd: cli::SyncTokenCmd,
+    },
     /// Print the OpenAPI 3.1 document (JSON) to stdout; needs no database. Import it into Apidog.
     Openapi,
     /// Container health probe: exit 0 when the URL answers 2xx.
@@ -67,7 +72,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // Read env/.env before any runtime thread exists.
     let settings = match &cli.cmd {
-        Some(Cmd::Healthcheck { .. }) | Some(Cmd::Openapi) => None,
+        Some(Cmd::Healthcheck { .. }) | Some(Cmd::Openapi) | Some(Cmd::SyncToken { .. }) => None,
         _ => Some(Settings::from_env()?),
     };
     init_tracing();
@@ -88,11 +93,14 @@ async fn run(cmd: Cmd, settings: Option<Settings>) -> Result<()> {
             .unwrap_or(false);
         std::process::exit(if ok { 0 } else { 1 });
     }
+    if let Cmd::SyncToken { cmd } = cmd {
+        return cli::sync_token(cmd);
+    }
     if matches!(cmd, Cmd::Openapi) {
         println!("{}", serde_json::to_string_pretty(&openapi::document()?)?);
         return Ok(());
     }
-    let s = settings.expect("settings are loaded for every command except healthcheck and openapi");
+    let s = settings.expect("settings are loaded for every command except healthcheck, openapi and sync-token");
     let pool = db::connect(&s.database_url, s.db_max_connections).await?;
 
     match cmd {
@@ -105,7 +113,7 @@ async fn run(cmd: Cmd, settings: Option<Settings>) -> Result<()> {
         Cmd::SyncUsers => cli::sync_once(pool, &s, Task::Users).await,
         Cmd::SyncAgents => cli::sync_once(pool, &s, Task::Agents).await,
         Cmd::Backend { cmd } => cli::backend(&pool, cmd).await,
-        Cmd::Healthcheck { .. } | Cmd::Openapi => unreachable!(),
+        Cmd::Healthcheck { .. } | Cmd::Openapi | Cmd::SyncToken { .. } => unreachable!(),
     }
 }
 
