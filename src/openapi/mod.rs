@@ -336,9 +336,8 @@ fn operations() -> ContractResult<Vec<Op>> {
     const ADMIN: &str = "/admin/api";
     let bad = bad_request()?;
     let id_param = |b: api_contracts::OperationBuilder| b.path_param("id", "integer", "Backend id");
-    let name_param = |b: api_contracts::OperationBuilder| {
-        b.path_param("name", "string", "Job name, e.g. sync_all_backend_users")
-    };
+    let name_param =
+        |b: api_contracts::OperationBuilder| b.path_param("name", "string", "Job name, e.g. sync_all_backend_users");
     let mut ops = Vec::new();
 
     // ---- public routing API

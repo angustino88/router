@@ -10,9 +10,11 @@ services:
       LISTEN_ADDR: 0.0.0.0:8000
       NGINX_MAP_FILE: /nginx-tenants/backends.map
       NGINX_ADMIN_DIR: /nginx-admin
+      ROUTING_SYNC_TOKENS_DIR: /run/secrets/sync-tokens
     volumes:
       - ./deploy/nginx/production/tenants:/nginx-tenants:ro
       - nginx_admin:/nginx-admin
+      - ./secrets/sync-tokens:/run/secrets/sync-tokens:ro   # one sync token per backend (sync-token create)
     restart: unless-stopped
 
   nginx:

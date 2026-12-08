@@ -29,7 +29,12 @@ pub struct Settings {
     pub nginx_internal_host_header: String,
     pub backend_sync_connect_timeout: Duration,
     pub backend_sync_read_timeout: Duration,
-    /// Bearer credential sent to every core backend's `/internal/*` routing sync API (`ROUTING_SYNC_TOKEN`).
+    /// Folder of per-backend sync tokens (`ROUTING_SYNC_TOKENS_DIR`): the file `<dir>/<prefix_key>` holds the
+    /// bearer credential sent to that backend's `/internal/*` routing sync API. Read on every request, so a new
+    /// or replaced file needs no restart. Create the files with `tenant-resolver sync-token create`.
+    pub routing_sync_tokens_dir: Option<String>,
+    /// Fallback credential for a backend without its own token file (`ROUTING_SYNC_TOKEN`). Not recommended:
+    /// every backend sees the token it receives, so a shared one lets any backend read the others' streams.
     pub routing_sync_token: Option<String>,
     /// Long-poll wait sent as `wait=` to `/internal/changes/{entity}` (`SYNC_LONGPOLL_WAIT`, 0..30 s).
     pub sync_longpoll_wait: u64,
@@ -89,6 +94,7 @@ impl Settings {
             nginx_internal_host_header: var("NGINX_INTERNAL_HOST_HEADER").unwrap_or_else(|| "localhost".into()),
             backend_sync_connect_timeout: secs_f64("BACKEND_SYNC_CONNECT_TIMEOUT", 5.0)?,
             backend_sync_read_timeout: secs_f64("BACKEND_SYNC_READ_TIMEOUT", 60.0)?,
+            routing_sync_tokens_dir: var("ROUTING_SYNC_TOKENS_DIR"),
             routing_sync_token: var("ROUTING_SYNC_TOKEN"),
             sync_longpoll_wait: parse("SYNC_LONGPOLL_WAIT", 30u64)?,
 

@@ -100,9 +100,7 @@ async fn not_allowed(method: Method) -> Response {
 pub fn router() -> Router<Arc<AppState>> {
     let id_token = || -> MethodRouter<Arc<AppState>> { post(by_id_token).fallback(not_allowed) };
     let agent_id = || -> MethodRouter<Arc<AppState>> { post(by_agent_id).fallback(not_allowed) };
-    Router::new()
-        .route(ID_TOKEN_PATH, id_token())
-        .route(AGENT_ID_PATH, agent_id())
+    Router::new().route(ID_TOKEN_PATH, id_token()).route(AGENT_ID_PATH, agent_id())
 }
 
 #[cfg(test)]
