@@ -1,13 +1,7 @@
-**/target/
+target/
 .git/
-.github/
 .cargo/
 .env
-.env.*
+.deploy-*
 docs/
 deploy/nginx/
-secrets/
-ssl_certificates/
-docker-compose*.yml
-Makefile
-openapi/
