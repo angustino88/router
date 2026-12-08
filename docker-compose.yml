@@ -1,4 +1,4 @@
-# Local / dev: PostgreSQL + Tenant Resolver + Nginx.
+# Local / dev: Tenant Resolver + Nginx, using an external PostgreSQL (DATABASE_URL in .env).
 #   cp .env.example .env      # then edit
 #   docker compose up -d --build
 # Admin: http://localhost:8080/admin/
