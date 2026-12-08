@@ -5,7 +5,7 @@
 //! | Module | Feature |
 //! |---|---|
 //! | [`routing`] | public API `by-id-token` / `by-agent-id` (+ Azure AD token check) |
-//! | [`admin`]   | admin page `/admin/` and admin API `/api/admin/*` |
+//! | [`admin`]   | admin page `/admin/` and admin API `/admin/api/*` |
 //! | [`jobs`]    | background jobs: backend sync, nginx map, scheduler (replaces Celery) |
 //! | [`nginx`]   | nginx backend map files |
 //! | [`openapi`] | OpenAPI document built from `api-contracts` (`openapi` command, `GET /openapi.json`) |

@@ -333,11 +333,11 @@ struct Op {
 }
 
 fn operations() -> ContractResult<Vec<Op>> {
-    const ADMIN: &str = "/api/admin";
+    const ADMIN: &str = "/admin/api";
     let bad = bad_request()?;
     let id_param = |b: api_contracts::OperationBuilder| b.path_param("id", "integer", "Backend id");
     let name_param = |b: api_contracts::OperationBuilder| {
-        b.path_param("name", "string", "Schedule name, e.g. sync_all_backend_users")
+        b.path_param("name", "string", "Job name, e.g. sync_all_backend_users")
     };
     let mut ops = Vec::new();
 
@@ -383,10 +383,20 @@ fn operations() -> ContractResult<Vec<Op>> {
 
     // ---- admin API
     ops.push(Op {
+        method: "get",
+        path: format!("{ADMIN}/session"),
+        id: "adminSession",
+        summary: "Check the admin credentials (HTTP Basic)",
+        admin: true,
+        contract: OperationContract::from_responses(admin_set(body::<LoginOk>(200), vec![])?)
+            .tags(["admin"])
+            .build()?,
+    });
+    ops.push(Op {
         method: "post",
-        path: format!("{ADMIN}/login"),
+        path: format!("{ADMIN}/session"),
         id: "adminLogin",
-        summary: "Check the admin credentials",
+        summary: "Check the admin credentials (HTTP Basic or username/password in the body)",
         admin: true,
         contract: OperationContract::from_responses(admin_set(
             body::<LoginOk>(200),
@@ -519,7 +529,7 @@ fn operations() -> ContractResult<Vec<Op>> {
     });
     ops.push(Op {
         method: "get",
-        path: format!("{ADMIN}/schedules"),
+        path: format!("{ADMIN}/jobs"),
         id: "adminListSchedules",
         summary: "Schedules and their last run",
         admin: true,
@@ -533,7 +543,7 @@ fn operations() -> ContractResult<Vec<Op>> {
     ] {
         ops.push(Op {
             method,
-            path: format!("{ADMIN}/schedules/{{name}}"),
+            path: format!("{ADMIN}/jobs/{{name}}"),
             id,
             summary,
             admin: true,
@@ -548,7 +558,7 @@ fn operations() -> ContractResult<Vec<Op>> {
     }
     ops.push(Op {
         method: "post",
-        path: format!("{ADMIN}/schedules/{{name}}/run"),
+        path: format!("{ADMIN}/jobs/{{name}}/run"),
         id: "adminRunSchedule",
         summary: "Run a task now",
         admin: true,
@@ -561,7 +571,7 @@ fn operations() -> ContractResult<Vec<Op>> {
     });
     ops.push(Op {
         method: "get",
-        path: format!("{ADMIN}/task-runs"),
+        path: format!("{ADMIN}/runs"),
         id: "adminListRuns",
         summary: "Run history",
         admin: true,
@@ -587,8 +597,7 @@ pub fn document() -> ContractResult<Value> {
     }
     let mut value = doc.to_value();
     value["info"]["description"] = json!(
-        "Routes users and agents to their department backend. Routing endpoints are public; \
-         through nginx they are served under /routing/... instead of /api/routing/... \
+        "Routes users and agents to their department backend. Routing endpoints are public. \
          Admin endpoints need the admin account (HTTP Basic, or username/password in the JSON body). \
          Error bodies keep the Django REST Framework shapes."
     );
@@ -603,25 +612,26 @@ mod tests {
     use super::*;
     use crate::db::jobs::Schedule;
 
-    const ROUTES: [(&str, &str); 18] = [
-        ("post", "/api/routing/auth/backend-info/by-id-token/"),
-        ("post", "/api/routing/auth/backend-info/by-agent-id/"),
-        ("post", "/api/admin/login"),
-        ("get", "/api/admin/backends"),
-        ("post", "/api/admin/backends"),
-        ("get", "/api/admin/backends/{id}"),
-        ("patch", "/api/admin/backends/{id}"),
-        ("put", "/api/admin/backends/{id}"),
-        ("delete", "/api/admin/backends/{id}"),
-        ("get", "/api/admin/backends/{id}/users"),
-        ("get", "/api/admin/backends/{id}/agents"),
-        ("get", "/api/admin/nginx"),
-        ("post", "/api/admin/nginx/reload"),
-        ("get", "/api/admin/schedules"),
-        ("patch", "/api/admin/schedules/{name}"),
-        ("put", "/api/admin/schedules/{name}"),
-        ("post", "/api/admin/schedules/{name}/run"),
-        ("get", "/api/admin/task-runs"),
+    const ROUTES: [(&str, &str); 19] = [
+        ("post", "/routing/resolve/user"),
+        ("post", "/routing/resolve/agent"),
+        ("get", "/admin/api/session"),
+        ("post", "/admin/api/session"),
+        ("get", "/admin/api/backends"),
+        ("post", "/admin/api/backends"),
+        ("get", "/admin/api/backends/{id}"),
+        ("patch", "/admin/api/backends/{id}"),
+        ("put", "/admin/api/backends/{id}"),
+        ("delete", "/admin/api/backends/{id}"),
+        ("get", "/admin/api/backends/{id}/users"),
+        ("get", "/admin/api/backends/{id}/agents"),
+        ("get", "/admin/api/nginx"),
+        ("post", "/admin/api/nginx/reload"),
+        ("get", "/admin/api/jobs"),
+        ("patch", "/admin/api/jobs/{name}"),
+        ("put", "/admin/api/jobs/{name}"),
+        ("post", "/admin/api/jobs/{name}/run"),
+        ("get", "/admin/api/runs"),
     ];
 
     fn refs(v: &Value, out: &mut Vec<String>) {
@@ -680,10 +690,10 @@ mod tests {
     #[test]
     fn path_parameters_are_declared() {
         let doc = document().unwrap();
-        let params = doc["paths"]["/api/admin/backends/{id}/users"]["get"]["parameters"].as_array().unwrap();
+        let params = doc["paths"]["/admin/api/backends/{id}/users"]["get"]["parameters"].as_array().unwrap();
         assert!(params.iter().any(|p| p["name"] == "id" && p["in"] == "path"));
         assert!(params.iter().any(|p| p["name"] == "search" && p["in"] == "query"));
-        let params = doc["paths"]["/api/admin/schedules/{name}"]["patch"]["parameters"].as_array().unwrap();
+        let params = doc["paths"]["/admin/api/jobs/{name}"]["patch"]["parameters"].as_array().unwrap();
         assert!(params.iter().any(|p| p["name"] == "name" && p["in"] == "path"));
     }
 
