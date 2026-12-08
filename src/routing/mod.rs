@@ -1,7 +1,7 @@
 //! Public routing API, request/response compatible with the Django views in `tenant/api.py`:
 //!
-//! * `POST /api/routing/auth/backend-info/by-id-token/`  body `{"id_token": "..."}`
-//! * `POST /api/routing/auth/backend-info/by-agent-id/`  body `{"agent_id": "..."}`
+//! * `POST /routing/resolve/user`   body `{"id_token": "..."}`
+//! * `POST /routing/resolve/agent`  body `{"agent_id": "..."}`
 //!
 //! Success: `200 {"mappings": [{"backend_name": "...", "prefix": "/t/<prefix_key>"}]}`.
 
@@ -25,9 +25,9 @@ use crate::{
     state::AppState,
 };
 
-pub const ID_TOKEN_PATH: &str = "/api/routing/auth/backend-info/by-id-token/";
+pub const ID_TOKEN_PATH: &str = "/routing/resolve/user";
 
-pub const AGENT_ID_PATH: &str = "/api/routing/auth/backend-info/by-agent-id/";
+pub const AGENT_ID_PATH: &str = "/routing/resolve/agent";
 
 fn mappings_response(mappings: Vec<lookups::Mapping>, not_found: &str) -> Response {
     if mappings.is_empty() {
@@ -102,9 +102,7 @@ pub fn router() -> Router<Arc<AppState>> {
     let agent_id = || -> MethodRouter<Arc<AppState>> { post(by_agent_id).fallback(not_allowed) };
     Router::new()
         .route(ID_TOKEN_PATH, id_token())
-        .route(ID_TOKEN_PATH.trim_end_matches('/'), id_token())
         .route(AGENT_ID_PATH, agent_id())
-        .route(AGENT_ID_PATH.trim_end_matches('/'), agent_id())
 }
 
 #[cfg(test)]

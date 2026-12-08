@@ -1,24 +1,24 @@
-//! Admin page (`/admin/`) and admin API (`/api/admin/*`), replacing the Django admin.
+//! Admin page (`/admin/`) and admin API (`/admin/api/*`), replacing the Django admin.
 //!
 //! Every API call needs the account from `.env`, as HTTP Basic auth or as `username` / `password`
 //! fields in the body (see [`auth`]).
 //!
 //! | Method | Path | |
 //! |---|---|---|
-//! | POST   | /api/admin/login                   | check credentials |
-//! | GET    | /api/admin/backends                | list backends |
-//! | POST   | /api/admin/backends                | create (`name`, `upstream_url`, `is_active`, `computer_sync_version`) |
-//! | GET    | /api/admin/backends/{id}           | one backend |
-//! | PATCH  | /api/admin/backends/{id}           | update (same fields, all optional; `prefix_key` is read-only) |
-//! | DELETE | /api/admin/backends/{id}           | delete with its user/agent mappings |
-//! | GET    | /api/admin/backends/{id}/users     | user mappings (`search`, `active`, `limit`) |
-//! | GET    | /api/admin/backends/{id}/agents    | agent mappings (`search`, `active`, `limit`) |
-//! | GET    | /api/admin/nginx                   | nginx map entries + last reload status |
-//! | POST   | /api/admin/nginx/reload            | regenerate the map and force an nginx reload |
-//! | GET    | /api/admin/schedules               | periodic jobs + last run |
-//! | PATCH  | /api/admin/schedules/{name}        | `enabled`, `interval_secs` |
-//! | POST   | /api/admin/schedules/{name}/run    | run now (202) |
-//! | GET    | /api/admin/task-runs               | run history (`task`, `limit`) |
+//! | GET, POST | /admin/api/session                  | check credentials |
+//! | GET    | /admin/api/backends                    | list backends |
+//! | POST   | /admin/api/backends                    | create (`name`, `upstream_url`, `is_active`, `computer_sync_version`) |
+//! | GET    | /admin/api/backends/{id}               | one backend |
+//! | PATCH  | /admin/api/backends/{id}               | update (same fields, all optional; `prefix_key` is read-only) |
+//! | DELETE | /admin/api/backends/{id}               | delete with its user/agent mappings |
+//! | GET    | /admin/api/backends/{id}/users         | user mappings (`search`, `active`, `limit`) |
+//! | GET    | /admin/api/backends/{id}/agents        | agent mappings (`search`, `active`, `limit`) |
+//! | GET    | /admin/api/nginx                       | nginx map entries + last reload status |
+//! | POST   | /admin/api/nginx/reload                | regenerate the map and force an nginx reload |
+//! | GET    | /admin/api/jobs                        | periodic jobs + last run |
+//! | PATCH  | /admin/api/jobs/{name}                 | `enabled`, `interval_secs` |
+//! | POST   | /admin/api/jobs/{name}/run             | run now (202) |
+//! | GET    | /admin/api/runs                        | run history (`task`, `limit`) |
 //! | GET    | /openapi.json                         | OpenAPI 3.1 document (admin credentials required) |
 
 use std::sync::Arc;
@@ -97,18 +97,18 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin", get(|| async { Redirect::permanent("/admin/") }))
         .route("/admin/", get(page))
         .route("/openapi.json", get(openapi_json))
-        .route("/api/admin/login", post(auth::login))
-        .route("/api/admin/backends", get(backends::list).post(backends::create))
+        .route("/admin/api/session", get(auth::login).post(auth::login))
+        .route("/admin/api/backends", get(backends::list).post(backends::create))
         .route(
-            "/api/admin/backends/:id",
+            "/admin/api/backends/:id",
             get(backends::get_one).patch(backends::update).put(backends::update).delete(backends::delete),
         )
-        .route("/api/admin/backends/:id/users", get(backends::list_users))
-        .route("/api/admin/backends/:id/agents", get(backends::list_agents))
-        .route("/api/admin/nginx", get(nginx::status))
-        .route("/api/admin/nginx/reload", post(nginx::force_reload))
-        .route("/api/admin/schedules", get(jobs::list_schedules))
-        .route("/api/admin/schedules/:name", patch(jobs::update_schedule).put(jobs::update_schedule))
-        .route("/api/admin/schedules/:name/run", post(jobs::run_schedule))
-        .route("/api/admin/task-runs", get(jobs::list_runs))
+        .route("/admin/api/backends/:id/users", get(backends::list_users))
+        .route("/admin/api/backends/:id/agents", get(backends::list_agents))
+        .route("/admin/api/nginx", get(nginx::status))
+        .route("/admin/api/nginx/reload", post(nginx::force_reload))
+        .route("/admin/api/jobs", get(jobs::list_schedules))
+        .route("/admin/api/jobs/:name", patch(jobs::update_schedule).put(jobs::update_schedule))
+        .route("/admin/api/jobs/:name/run", post(jobs::run_schedule))
+        .route("/admin/api/runs", get(jobs::list_runs))
 }

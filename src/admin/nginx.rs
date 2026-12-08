@@ -21,7 +21,7 @@ pub(super) async fn status(State(s): State<Arc<AppState>>, headers: HeaderMap) -
 }
 
 /// Regenerates the map from the database and asks the nginx watcher to test + reload now,
-/// even if the file did not change. The result appears in `GET /api/admin/nginx` a few seconds later.
+/// even if the file did not change. The result appears in `GET /admin/api/nginx` a few seconds later.
 pub(super) async fn force_reload(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     tri!(authorize_with_body(&s, &headers, &body).await);
     let map = match jobs::render_nginx_map_recorded(&s.pool, &s.maps, "force").await {
