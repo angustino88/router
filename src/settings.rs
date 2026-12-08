@@ -1,21 +1,24 @@
-//! Runtime settings, read from the environment (and an optional `.env` file).
+//! Runtime settings. Variables shared with the old Django service keep their names and defaults
+//! (`tenant_resolver_service/settings.py`).
 
 use std::{env, fs, path::Path, time::Duration};
 
 use anyhow::{bail, Context, Result};
 
+pub const DEFAULT_AAD_AUDIENCE: &str = "eb57f92a-fe50-46b7-b0d8-775cb6b9bdc6";
+pub const DEFAULT_AAD_JWKS_URL: &str =
+    "https://login.microsoftonline.com/0ae51e19-07c8-4e4b-bb6d-648ee58410f4/discovery/v2.0/keys";
+
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Address the HTTP API listens on (`LISTEN_ADDR`, default `0.0.0.0:8000`).
+    /// Address the HTTP API listens on. `LISTEN_ADDR`, else `0.0.0.0:$HOST_PORT`, else `0.0.0.0:8000`.
     pub listen_addr: String,
     pub database_url: String,
     pub db_max_connections: u32,
-    /// Create or upgrade the tables at start-up.
+    /// Create the Django-compatible tables if they do not exist yet.
     pub auto_migrate: bool,
 
-    /// Expected `aud` of users' ID tokens: the frontend's application (client) ID (`AAD_AUDIENCE`).
     pub aad_audience: String,
-    /// Signing keys of the tenant (`AAD_JWKS_URL`, default derived from `AAD_TENANT_ID`).
     pub aad_jwks_url: String,
     /// How long fetched signing keys are trusted before a background refresh.
     pub aad_jwks_cache_ttl: Duration,
@@ -26,58 +29,38 @@ pub struct Settings {
     pub nginx_internal_host_header: String,
     pub backend_sync_connect_timeout: Duration,
     pub backend_sync_read_timeout: Duration,
-    /// How the Router authenticates to the backends' `/internal/*` API (`ROUTING_SYNC_AUTH`).
-    pub sync_auth: SyncAuthSettings,
+    /// Bearer credential sent to every core backend's `/internal/*` routing sync API (`ROUTING_SYNC_TOKEN`).
+    pub routing_sync_token: Option<String>,
     /// Long-poll wait sent as `wait=` to `/internal/changes/{entity}` (`SYNC_LONGPOLL_WAIT`, 0..30 s).
     pub sync_longpoll_wait: u64,
 
-    /// Master switch for the scheduler and the stream sync. Schedules live in the database.
+    /// Master switch for the scheduler (replaces Celery beat + worker). Schedules live in the database.
     pub sync_enabled: bool,
-    /// Interval of the stream check jobs when their schedule is first created (`SYNC_CHECK_INTERVAL`).
-    pub sync_check_interval: Duration,
+    /// Initial intervals, used only the first time the schedule rows are created
+    /// (after the intervals found in an old `django_celery_beat` table, if any).
+    pub user_sync_interval: Duration,
+    pub agent_sync_interval: Duration,
 
-    /// Directory shared with the nginx container: backend map, reload request, nginx status (`NGINX_MAP_DIR`).
-    pub nginx_map_dir: String,
+    /// Git-managed nginx map (read-only here), e.g. the mounted `deploy/nginx/production/tenants/backends.map`.
+    pub nginx_map_file: String,
+    /// Shared volume with the nginx container: generated map, reload request, nginx status.
+    pub nginx_admin_dir: String,
 
-    /// Admin account for /admin/ and /admin/api/*. Both must be set, otherwise admin is disabled.
+    /// Admin account for /admin/ and /api/admin/*. Both must be set, otherwise admin is disabled.
     pub admin_username: Option<String>,
     pub admin_password: Option<String>,
-
-    /// Only one replica runs the stream sync and the scheduler (PostgreSQL advisory lock, `LEADER_ELECTION`).
-    pub leader_election: bool,
-}
-
-/// Sync credential (routing-spec section 10.3).
-#[derive(Debug, Clone)]
-pub enum SyncAuthSettings {
-    /// Method B: static bearer token. `token` is the default for every backend; a file
-    /// `<tokens_dir>/<prefix_key>` overrides it per backend (one token per backend, AUTH-2).
-    Static { token: Option<String>, tokens_dir: Option<String> },
-    /// Method A: Entra application token (OAuth2 client credentials), one audience per backend.
-    Entra {
-        tenant_id: String,
-        client_id: String,
-        client_secret: String,
-        /// `{backend_id}` is replaced with the backend's registered `backend_id`.
-        scope_template: String,
-        /// Token endpoint; `{tenant}` is replaced with `tenant_id`.
-        token_url: String,
-    },
 }
 
 impl Settings {
     pub fn from_env() -> Result<Settings> {
         load_env_file();
 
-        let database_url = var("DATABASE_URL").context("DATABASE_URL is not set")?;
-        if !(database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")) {
-            bail!("DATABASE_URL must be a PostgreSQL URL (postgres://user:pass@host:5432/db)");
-        }
-        let aad_jwks_url = match (var("AAD_JWKS_URL"), var("AAD_TENANT_ID")) {
-            (Some(url), _) => url,
-            (None, Some(tenant)) => format!("https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys"),
-            (None, None) => bail!("AAD_TENANT_ID (or AAD_JWKS_URL) is not set"),
+        let listen_addr = match var("LISTEN_ADDR") {
+            Some(a) => a,
+            None => format!("0.0.0.0:{}", var("HOST_PORT").unwrap_or_else(|| "8000".into())),
         };
+
+        let database_url = normalize_db_url(&var("DATABASE_URL").context("DATABASE_URL is not set")?)?;
 
         let ca_bundle = match var("CA_BUNDLE") {
             Some(p) if p.is_empty() => None,
@@ -89,36 +72,36 @@ impl Settings {
         };
 
         let settings = Settings {
-            listen_addr: var("LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8000".into()),
+            listen_addr,
             database_url,
             db_max_connections: parse("DB_MAX_CONNECTIONS", 20u32)?,
             auto_migrate: parse_bool("AUTO_MIGRATE", true)?,
 
-            aad_audience: var("AAD_AUDIENCE").context("AAD_AUDIENCE (the frontend's client ID) is not set")?,
-            aad_jwks_url,
+            aad_audience: var("AAD_AUDIENCE").unwrap_or_else(|| DEFAULT_AAD_AUDIENCE.into()),
+            aad_jwks_url: var("AAD_JWKS_URL").unwrap_or_else(|| DEFAULT_AAD_JWKS_URL.into()),
             aad_jwks_cache_ttl: Duration::from_secs(parse("AAD_JWKS_CACHE_TTL", 3600u64)?),
             ca_bundle,
 
             nginx_internal_base_url: var("NGINX_INTERNAL_BASE_URL")
-                .unwrap_or_else(|| "http://nginx:8080".into())
+                .unwrap_or_else(|| "http://nginx".into())
                 .trim_end_matches('/')
                 .to_string(),
             nginx_internal_host_header: var("NGINX_INTERNAL_HOST_HEADER").unwrap_or_else(|| "localhost".into()),
             backend_sync_connect_timeout: secs_f64("BACKEND_SYNC_CONNECT_TIMEOUT", 5.0)?,
             backend_sync_read_timeout: secs_f64("BACKEND_SYNC_READ_TIMEOUT", 60.0)?,
-            sync_auth: sync_auth_from_env()?,
+            routing_sync_token: var("ROUTING_SYNC_TOKEN"),
             sync_longpoll_wait: parse("SYNC_LONGPOLL_WAIT", 30u64)?,
 
             sync_enabled: parse_bool("SYNC_ENABLED", true)?,
-            sync_check_interval: Duration::from_secs(parse("SYNC_CHECK_INTERVAL", 3600u64)?),
+            user_sync_interval: Duration::from_secs(parse("USER_SYNC_INTERVAL", 300u64)?),
+            agent_sync_interval: Duration::from_secs(parse("AGENT_SYNC_INTERVAL", 60u64)?),
 
-            nginx_map_dir: var("NGINX_MAP_DIR").unwrap_or_else(|| "/nginx-map".into()),
+            nginx_map_file: var("NGINX_MAP_FILE").unwrap_or_else(|| "/nginx-tenants/backends.map".into()),
+            nginx_admin_dir: var("NGINX_ADMIN_DIR").unwrap_or_else(|| "/nginx-admin".into()),
 
             // Not trimmed beyond `var`: spaces at the ends of a password in .env are almost always a mistake.
             admin_username: var("ADMIN_USERNAME"),
             admin_password: var("ADMIN_PASSWORD"),
-
-            leader_election: parse_bool("LEADER_ELECTION", true)?,
         };
         if settings.sync_longpoll_wait > 30 {
             bail!("SYNC_LONGPOLL_WAIT must be between 0 and 30 seconds (the backend maximum)");
@@ -129,41 +112,6 @@ impl Settings {
         }
         Ok(settings)
     }
-}
-
-fn sync_auth_from_env() -> Result<SyncAuthSettings> {
-    let mode = var("ROUTING_SYNC_AUTH").unwrap_or_else(|| "static".into()).to_ascii_lowercase();
-    match mode.as_str() {
-        "static" => Ok(SyncAuthSettings::Static {
-            token: secret("ROUTING_SYNC_TOKEN")?,
-            tokens_dir: var("ROUTING_SYNC_TOKENS_DIR"),
-        }),
-        "entra" => {
-            let need =
-                |name: &str| var(name).with_context(|| format!("{name} is required when ROUTING_SYNC_AUTH=entra"));
-            Ok(SyncAuthSettings::Entra {
-                tenant_id: need("ROUTING_SYNC_ENTRA_TENANT_ID")?,
-                client_id: need("ROUTING_SYNC_CLIENT_ID")?,
-                client_secret: secret("ROUTING_SYNC_CLIENT_SECRET")?
-                    .context("ROUTING_SYNC_CLIENT_SECRET or ROUTING_SYNC_CLIENT_SECRET_FILE is required when ROUTING_SYNC_AUTH=entra")?,
-                scope_template: var("ROUTING_SYNC_SCOPE_TEMPLATE")
-                    .unwrap_or_else(|| "api://labmango-{backend_id}/.default".into()),
-                token_url: var("ROUTING_SYNC_TOKEN_URL")
-                    .unwrap_or_else(|| "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token".into()),
-            })
-        }
-        other => bail!("ROUTING_SYNC_AUTH={other:?} must be static or entra"),
-    }
-}
-
-/// Secret from `NAME`, or from the file named by `NAME_FILE` (Docker secrets, AUTH-7). The file wins.
-fn secret(name: &str) -> Result<Option<String>> {
-    if let Some(path) = var(&format!("{name}_FILE")) {
-        let text = fs::read_to_string(&path).with_context(|| format!("read {name}_FILE {path}"))?;
-        let text = text.trim().to_string();
-        return Ok((!text.is_empty()).then_some(text));
-    }
-    Ok(var(name))
 }
 
 /// Non-empty environment variable.
@@ -189,7 +137,7 @@ fn secs_f64(name: &str, default: f64) -> Result<Duration> {
     Ok(Duration::from_secs_f64(v))
 }
 
-/// Accepted boolean spellings: true/on/ok/y/yes/1 and false/off/n/no/0.
+/// Same truthy values as django-environ's `env.bool`.
 fn parse_bool(name: &str, default: bool) -> Result<bool> {
     match var(name) {
         None => Ok(default),
@@ -199,6 +147,19 @@ fn parse_bool(name: &str, default: bool) -> Result<bool> {
             _ => bail!("{name}={v:?} is not a boolean"),
         },
     }
+}
+
+/// django-environ accepts `psql://`, `pgsql://`, `postgresql://` and `postgres://`; sqlx wants the last two.
+fn normalize_db_url(url: &str) -> Result<String> {
+    for (from, to) in [("psql://", "postgres://"), ("pgsql://", "postgres://"), ("postgis://", "postgres://")] {
+        if let Some(rest) = url.strip_prefix(from) {
+            return Ok(format!("{to}{rest}"));
+        }
+    }
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        return Ok(url.to_string());
+    }
+    bail!("DATABASE_URL must be a PostgreSQL URL (postgres://user:pass@host:5432/db)")
 }
 
 /// Reads `$ENV_FILE` (default `./.env`) like `environ.Env.read_env`: `KEY=value` lines,
@@ -256,5 +217,12 @@ mod tests {
                 ("D".into(), "v".into()),
             ]
         );
+    }
+
+    #[test]
+    fn db_url_schemes() {
+        assert_eq!(normalize_db_url("psql://u:p@h/db").unwrap(), "postgres://u:p@h/db");
+        assert_eq!(normalize_db_url("postgresql://u@h/db").unwrap(), "postgresql://u@h/db");
+        assert!(normalize_db_url("sqlite:///x.db").is_err());
     }
 }

@@ -1,4 +1,4 @@
-//! `serve`: wires everything together and runs the HTTP server, the scheduler and the stream sync until SIGTERM.
+//! `serve`: wires everything together and runs the HTTP server and the scheduler until SIGTERM.
 
 use std::{sync::Arc, time::Duration};
 
@@ -9,14 +9,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     admin::AdminAccount,
     db, http,
-    jobs::{
-        self,
-        leader::{run_while_leader, Leadership},
-        sync::Syncer,
-        Runner,
-    },
+    jobs::{self, sync::Syncer, Runner},
     nginx::NginxMaps,
-    outbound,
     routing::aad::Aad,
     settings::Settings,
     state::AppState,
@@ -28,14 +22,14 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
     }
     jobs::init(&pool, &s).await?;
 
-    let maps = Arc::new(NginxMaps::new(&s.nginx_map_dir));
-    // Write the map at start-up so nginx has a current file before the first scheduled run.
-    match jobs::write_nginx_map_recorded(&pool, &maps, "startup").await {
+    let maps = Arc::new(NginxMaps::new(&s.nginx_map_file, &s.nginx_admin_dir));
+    // Write the generated map once at start-up so nginx has a current file even before the first schedule.
+    match jobs::render_nginx_map(&pool, &maps).await {
         Ok(v) => tracing::info!(result = %v, "nginx map generated"),
         Err(e) => tracing::warn!("nginx map not generated at start-up: {e}"),
     }
 
-    let aad = Aad::new(outbound::client(&s)?, s.aad_jwks_url.clone(), &s.aad_audience, s.aad_jwks_cache_ttl);
+    let aad = Aad::new(outbound_client(&s)?, s.aad_jwks_url.clone(), &s.aad_audience, s.aad_jwks_cache_ttl);
     let syncer = Arc::new(Syncer::new(pool.clone(), &s)?);
     let runner = Arc::new(Runner::new(pool.clone(), syncer.clone(), maps.clone()));
     let admin = match (&s.admin_username, &s.admin_password) {
@@ -45,31 +39,21 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
             None
         }
     };
-    let leadership = Arc::new(Leadership::new(s.leader_election));
     let state = Arc::new(AppState {
         pool: pool.clone(),
         aad,
         admin,
         runner: runner.clone(),
         maps,
-        sync_enabled: s.sync_enabled,
-        leadership: leadership.clone(),
+        scheduler_enabled: s.sync_enabled,
     });
 
     let cancel = CancellationToken::new();
     let mut handles = Vec::new();
     if s.sync_enabled {
-        // Scheduler + continuous routing sync (one long-poll loop per active backend and stream), on the leader only.
-        let (p, r, sy) = (pool.clone(), runner, syncer);
-        let work = move |token: CancellationToken| {
-            let (p, r, sy) = (p.clone(), r.clone(), sy.clone());
-            async move {
-                let scheduler = tokio::spawn(jobs::run_scheduler(p.clone(), r, token.clone()));
-                let streams = tokio::spawn(jobs::stream::run_streams(p, sy, token));
-                let _ = tokio::join!(scheduler, streams);
-            }
-        };
-        handles.push(tokio::spawn(run_while_leader(pool.clone(), leadership, cancel.clone(), work)));
+        handles.push(tokio::spawn(jobs::run_scheduler(pool.clone(), runner, cancel.clone())));
+        // Continuous routing sync: one long-poll loop per (active backend, stream).
+        handles.push(tokio::spawn(jobs::stream::run_streams(pool.clone(), syncer, cancel.clone())));
     } else {
         tracing::info!(
             "scheduler and stream sync disabled (SYNC_ENABLED=false); jobs can still be run from the admin page"
@@ -78,7 +62,7 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
 
     let listener =
         tokio::net::TcpListener::bind(&s.listen_addr).await.with_context(|| format!("bind {}", s.listen_addr))?;
-    tracing::info!(addr = %s.listen_addr, "router listening");
+    tracing::info!(addr = %s.listen_addr, "tenant resolver listening");
 
     let shutdown = cancel.clone();
     axum::serve(listener, http::router(state))
@@ -90,7 +74,7 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
 
     cancel.cancel();
     for h in handles {
-        let _ = tokio::time::timeout(Duration::from_secs(20), h).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
     }
     pool.close().await;
     tracing::info!("stopped");
@@ -105,4 +89,20 @@ async fn shutdown_signal() {
         _ = term.recv() => {}
     }
     tracing::info!("shutdown requested");
+}
+
+/// Client for Microsoft endpoints. Honours HTTP(S)_PROXY like Python `requests`, and trusts the
+/// system CA bundle (where the Docker image installs the Bosch root/issuing CAs) in addition to
+/// the built-in roots.
+fn outbound_client(s: &Settings) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(10)).connect_timeout(Duration::from_secs(5));
+    if let Some(path) = &s.ca_bundle {
+        let pem = std::fs::read(path).with_context(|| format!("read CA bundle {path}"))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem).with_context(|| format!("parse CA bundle {path}"))?;
+        tracing::info!(path, certs = certs.len(), "extra CA certificates loaded");
+        for c in certs {
+            b = b.add_root_certificate(c);
+        }
+    }
+    Ok(b.build()?)
 }

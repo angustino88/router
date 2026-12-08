@@ -1,13 +1,9 @@
-//! Public routing API: which backend serves a user or an agent.
+//! Public routing API, request/response compatible with the Django views in `tenant/api.py`:
 //!
-//! * `POST /routing/resolve/user`   `{"id_token": "<Microsoft ID token>"}`
-//! * `POST /routing/resolve/agent`  `{"agent_id": "<agent UUID>"}`
+//! * `POST /api/routing/auth/backend-info/by-id-token/`  body `{"id_token": "..."}`
+//! * `POST /api/routing/auth/backend-info/by-agent-id/`  body `{"agent_id": "..."}`
 //!
-//! Success: `200 {"data": {"backend_id": "...", "name": "...", "prefix": "/t/<prefix_key>"}}`.
-//! Errors: `400 validation_failed | invalid_token`, `404 not_routed`, `409 ambiguous_route`.
-//!
-//! A key claimed by more than one active backend is a conflict (backend routing spec CNS-6): it resolves to
-//! nothing and is logged, so nobody is silently sent to one of two departments.
+//! Success: `200 {"mappings": [{"backend_name": "...", "prefix": "/t/<prefix_key>"}]}`.
 
 pub mod aad;
 
@@ -16,114 +12,112 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
-    Router,
+    routing::{post, MethodRouter},
+    Json, Router,
 };
+use serde_json::json;
 
 use crate::{
-    db::{
-        claims::{self, canonical_uuid, Route},
-        Kind,
-    },
-    http::api::{data, json_body, ApiError, ApiResult, Fields},
-    metrics,
+    db::routing as lookups,
+    http::drf::{char_field, detail, request_data, server_error},
     state::AppState,
 };
 
-pub const RESOLVE_USER_PATH: &str = "/routing/resolve/user";
-pub const RESOLVE_AGENT_PATH: &str = "/routing/resolve/agent";
+pub const ID_TOKEN_PATH: &str = "/api/routing/auth/backend-info/by-id-token/";
 
-/// One route, or the matching error.
-fn single_route(kind: Kind, mut routes: Vec<Route>) -> ApiResult {
-    let what = match kind {
-        Kind::Users => "user",
-        Kind::Agents => "agent",
+pub const AGENT_ID_PATH: &str = "/api/routing/auth/backend-info/by-agent-id/";
+
+fn mappings_response(mappings: Vec<lookups::Mapping>, not_found: &str) -> Response {
+    if mappings.is_empty() {
+        return detail(StatusCode::NOT_FOUND, not_found);
+    }
+    (StatusCode::OK, Json(json!({ "mappings": mappings }))).into_response()
+}
+
+/// `GetBackendInfoByUserIdTokenAPIView.post`
+async fn by_id_token(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let data = match request_data(&headers, &body) {
+        Ok(d) => d,
+        Err(r) => return r,
     };
-    match routes.len() {
-        0 => Err(ApiError::new(StatusCode::NOT_FOUND, "not_routed", format!("No backend serves this {what}."))),
-        1 => Ok(data(StatusCode::OK, routes.remove(0))),
-        _ => {
-            let prefixes: Vec<&str> = routes.iter().map(|r| r.prefix.as_str()).collect();
-            // The key itself is sensitive (spec 10.6): log only where it is claimed.
-            tracing::warn!(entity = kind.entity(), backends = ?prefixes, "routing conflict: key claimed by several backends");
-            Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "ambiguous_route",
-                format!(
-                    "This {what} is assigned to more than one backend. Ask an administrator to fix the assignment."
-                ),
-            ))
+    let id_token = match char_field(&data, "id_token") {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+
+    let payload = match s.aad.decode_id_token(&id_token).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("AAD token validation failed: {e:#}");
+            return detail(StatusCode::BAD_REQUEST, aad::INVALID_TOKEN);
         }
-    }
-}
-
-/// Counts the outcome (`router_routing_requests_total`).
-fn record(kind: Kind, result: ApiResult) -> Response {
-    let response = result.unwrap_or_else(IntoResponse::into_response);
-    let outcome = match response.status() {
-        StatusCode::OK => "ok",
-        StatusCode::NOT_FOUND => "not_routed",
-        StatusCode::CONFLICT => "ambiguous",
-        s if s.is_client_error() => "rejected",
-        _ => "error",
     };
-    metrics::inc("router_routing_requests_total", &[("entity", kind.entity()), ("outcome", outcome)]);
-    response
+    // The user is identified by the Entra identity (tid + oid), the key the core backends publish.
+    let key = match aad::extract_user_key(&payload) {
+        Ok(k) => k,
+        Err(msg) => return detail(StatusCode::BAD_REQUEST, msg),
+    };
+
+    match lookups::active_backends_by_user_key(&s.pool, &key).await {
+        Ok(m) => mappings_response(m, "No backend access found for this user."),
+        Err(e) => server_error(e),
+    }
 }
 
-async fn resolve_user(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    let result = async {
-        let body = json_body(&headers, &body)?;
-        let mut f = Fields::new(&body);
-        let id_token = f.required_string("id_token")?;
-        f.finish()?;
-        let claims = s.aad.decode_id_token(&id_token).await.map_err(|e| {
-            tracing::warn!("ID token rejected: {e:#}");
-            ApiError::new(StatusCode::BAD_REQUEST, "invalid_token", aad::INVALID_TOKEN)
-        })?;
-        // The user is identified by the Entra identity (tid + oid), the key the backends publish.
-        let key =
-            aad::extract_user_key(&claims).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, "invalid_token", m))?;
-        single_route(Kind::Users, claims::routes_for(&s.pool, Kind::Users, &key).await?)
+/// `GetBackendInfoByAgentIdAPIView.post`
+async fn by_agent_id(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let data = match request_data(&headers, &body) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let agent_id = match char_field(&data, "agent_id") {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match lookups::active_backends_by_agent_id(&s.pool, &agent_id).await {
+        Ok(m) => mappings_response(m, "No backend access found for this agent."),
+        Err(e) => server_error(e),
     }
-    .await;
-    record(Kind::Users, result)
 }
 
-async fn resolve_agent(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    let result = async {
-        let body = json_body(&headers, &body)?;
-        let mut f = Fields::new(&body);
-        let raw = f.required_string("agent_id")?;
-        f.finish()?;
-        let key =
-            canonical_uuid(&raw).ok_or_else(|| ApiError::field("agent_id", "invalid_format", "Must be a UUID."))?;
-        single_route(Kind::Agents, claims::routes_for(&s.pool, Kind::Agents, &key).await?)
+/// Other methods: DRF answers OPTIONS with view metadata and anything else with 405.
+async fn not_allowed(method: Method) -> Response {
+    let allow = [(header::ALLOW, HeaderValue::from_static("POST, OPTIONS"))];
+    if method == Method::OPTIONS {
+        let meta = json!({
+            "renders": ["application/json"],
+            "parses": ["application/json", "application/x-www-form-urlencoded"],
+        });
+        return (StatusCode::OK, allow, Json(meta)).into_response();
     }
-    .await;
-    record(Kind::Agents, result)
+    let mut r = detail(StatusCode::METHOD_NOT_ALLOWED, format!("Method \"{method}\" not allowed."));
+    r.headers_mut().insert(header::ALLOW, HeaderValue::from_static("POST, OPTIONS"));
+    r
 }
 
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new().route(RESOLVE_USER_PATH, post(resolve_user)).route(RESOLVE_AGENT_PATH, post(resolve_agent))
+    let id_token = || -> MethodRouter<Arc<AppState>> { post(by_id_token).fallback(not_allowed) };
+    let agent_id = || -> MethodRouter<Arc<AppState>> { post(by_agent_id).fallback(not_allowed) };
+    Router::new()
+        .route(ID_TOKEN_PATH, id_token())
+        .route(ID_TOKEN_PATH.trim_end_matches('/'), id_token())
+        .route(AGENT_ID_PATH, agent_id())
+        .route(AGENT_ID_PATH.trim_end_matches('/'), agent_id())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use serde_json::Value;
 
-    fn route(p: &str) -> Route {
-        Route { backend_id: p.into(), name: p.into(), prefix: format!("/t/{p}") }
-    }
-
-    #[test]
-    fn one_route_or_an_error() {
-        assert!(single_route(Kind::Users, vec![route("a")]).is_ok());
-        let e = single_route(Kind::Users, vec![]).unwrap_err();
-        assert_eq!((e.status, e.code), (StatusCode::NOT_FOUND, "not_routed"));
-        let e = single_route(Kind::Agents, vec![route("a"), route("b")]).unwrap_err();
-        assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "ambiguous_route"));
+    #[tokio::test]
+    async fn not_allowed_is_drf_shaped() {
+        let r = not_allowed(Method::GET).await;
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body: Value = serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"detail": "Method \"GET\" not allowed."}));
     }
 }

@@ -1,8 +1,10 @@
-//! Microsoft Entra ID-token validation: RS256, signing key picked by `kid` from `AAD_JWKS_URL`,
-//! `aud == AAD_AUDIENCE`, `exp` and `nbf` checked.
+//! Azure AD ID-token validation, equivalent to `service._decode_id_token`:
+//! RS256, signing key picked by `kid` from `AAD_JWKS_URL`, `aud == AAD_AUDIENCE`, `exp` (and `nbf`) checked.
 //!
-//! Keys are cached for `AAD_JWKS_CACHE_TTL`, refreshed immediately when an unknown `kid` shows up (at most once
-//! every 30 s), and the last good keys stay in use while Microsoft is unreachable.
+//! Difference from Python (on purpose, for speed): the Python code builds a new `PyJWKClient` per request and
+//! therefore downloads the JWKS on every call. Here keys are cached for `AAD_JWKS_CACHE_TTL`, refreshed
+//! immediately when an unknown `kid` shows up (at most once every 30 s), and the last good keys stay in use if
+//! Microsoft is unreachable.
 
 use std::{
     collections::HashMap,
@@ -14,8 +16,8 @@ use anyhow::{bail, Context, Result};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde_json::Value;
 
-/// Message returned to clients for every validation failure; the cause is logged.
-pub const INVALID_TOKEN: &str = "The Microsoft ID token is invalid or expired.";
+/// Message returned to clients for every validation failure (same text as Python's `AADAuthError`).
+pub const INVALID_TOKEN: &str = "Microsoft Token is invalid or expired";
 
 const MIN_FORCED_REFRESH: Duration = Duration::from_secs(30);
 
@@ -38,7 +40,7 @@ impl Aad {
     pub fn new(http: reqwest::Client, jwks_url: String, audience: &str, ttl: Duration) -> Aad {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[audience]);
-        // No leeway; `exp`/`nbf` verified when present; `aud` required.
+        // PyJWT defaults: no leeway, `exp`/`nbf`/`aud` verified when present, `aud` required because an audience is set.
         validation.leeway = 0;
         validation.validate_exp = true;
         validation.validate_nbf = true;
@@ -90,10 +92,7 @@ impl Aad {
                     *self.cache.write().unwrap() = Some(set.clone());
                     return set.keys.get(kid).cloned().with_context(|| format!("no signing key with kid {kid}"));
                 }
-                Err(e) => {
-                    crate::metrics::inc("router_jwks_refresh_failures_total", &[]);
-                    tracing::warn!("JWKS refresh failed, using cached keys if any: {e:#}");
-                }
+                Err(e) => tracing::warn!("JWKS refresh failed, using cached keys if any: {e:#}"),
             }
         }
         let current = self.cache.read().unwrap().clone();
@@ -139,10 +138,9 @@ pub fn parse_jwks(body: &Value) -> Result<HashMap<String, DecodingKey>> {
 pub fn extract_user_key(payload: &serde_json::Map<String, Value>) -> Result<String, &'static str> {
     let claim = |name: &str| match payload.get(name) {
         Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim()),
-        _ => Err("The ID token has no tid or oid claim."),
+        _ => Err("tid and oid were not found in id_token payload."),
     };
-    let parse =
-        |raw: &str| uuid::Uuid::parse_str(raw).map_err(|_| "The tid and oid claims of the ID token must be UUIDs.");
+    let parse = |raw: &str| uuid::Uuid::parse_str(raw).map_err(|_| "tid and oid must be UUIDs.");
     let tid = parse(claim("tid")?)?;
     let oid = parse(claim("oid")?)?;
     Ok(format!("entra:{}:{}", tid.hyphenated(), oid.hyphenated()))
@@ -169,11 +167,11 @@ mod tests {
         );
         assert_eq!(
             extract_user_key(&payload(json!({"tid": "0ae51e19-07c8-4e4b-bb6d-648ee58410f4"}))).unwrap_err(),
-            "The ID token has no tid or oid claim."
+            "tid and oid were not found in id_token payload."
         );
         assert_eq!(
             extract_user_key(&payload(json!({"tid": "x", "oid": "7709c6de-b8bf-4ffa-af27-f641536c746d"}))).unwrap_err(),
-            "The tid and oid claims of the ID token must be UUIDs."
+            "tid and oid must be UUIDs."
         );
         assert!(extract_user_key(&payload(json!({"tid": 1, "oid": 2}))).is_err());
     }

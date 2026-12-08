@@ -1,157 +1,177 @@
-//! Backend registry and the read-only claim lists.
+//! Backend CRUD (replaces the Django admin page for Backend) and read-only mapping views.
+//!
+//! Every change regenerates the nginx map right away, so a new or edited `upstream_url` is routed by
+//! nginx within a few seconds (the nginx watcher reloads on file change).
 
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::Response,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
 };
 use serde_json::{json, Value};
 
-use super::{auth::guarded, fields, API};
+use super::{
+    auth::{authorize, authorize_with_body},
+    db_error,
+    fields::{name_field, not_found, opt_bool, opt_int, parse_id, url_field},
+};
 use crate::{
-    db::{
-        backends::{self as db, BackendPatch, NewBackend},
-        claims, Kind,
-    },
-    http::api::{data, data_with_meta, json_body, no_content, ApiError, ApiResult, Fields},
-    jobs::write_nginx_map_recorded,
+    db::{backends as backend_db, mappings, Kind},
+    http::drf::{detail, field_error},
+    jobs,
     state::AppState,
 };
 
-fn validated(field: &str, r: Result<String, String>) -> Result<String, ApiError> {
-    r.map_err(|m| ApiError::field(field, "invalid", m))
-}
-
-fn duplicate(e: sqlx::Error) -> ApiError {
-    if db::is_duplicate_backend_id(&e) {
-        ApiError::field("backend_id", "duplicate", "Another backend already uses this backend_id.")
-    } else {
-        ApiError::internal(e)
-    }
-}
-
-/// Rewrites the nginx map after a change; the outcome is returned as `meta.nginx_map`.
-async fn regenerate(s: &AppState) -> Value {
-    match write_nginx_map_recorded(&s.pool, &s.maps, "admin").await {
+/// Regenerates the nginx map after a change. A failure does not undo the database change; it is
+/// returned to the caller (`nginx_map` field) and shown on the admin page.
+async fn refresh_nginx_map(s: &AppState) -> Value {
+    match jobs::render_nginx_map_recorded(&s.pool, &s.maps, "admin").await {
         Ok(v) => v,
-        Err(e) => json!({ "error": e }),
+        Err(e) => {
+            tracing::error!("nginx map regeneration failed: {e}");
+            json!({"error": e})
+        }
     }
 }
 
-/// `GET /admin/api/backends`
-pub async fn list(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    guarded(&s, &headers, || async { Ok(data(StatusCode::OK, db::list_views(&s.pool).await?)) }).await
+fn with_map(mut body: Value, map: Value) -> Value {
+    if let Value::Object(m) = &mut body {
+        m.insert("nginx_map".into(), map);
+    }
+    body
 }
 
-/// `GET /admin/api/backends/{id}`
-pub async fn get_one(State(s): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
-    guarded(&s, &headers, || async {
-        Ok(data(StatusCode::OK, db::get_view(&s.pool, id).await?.ok_or_else(ApiError::not_found)?))
-    })
-    .await
+pub(super) async fn list(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    tri!(authorize(&s, &headers, None).await);
+    Json(json!({"backends": db!(backend_db::list_views(&s.pool).await)})).into_response()
 }
 
-/// `POST /admin/api/backends`: `name` (required), `backend_id`, `upstream_url`, `is_active`.
-pub async fn create(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    guarded(&s, &headers, || async {
-        let body = json_body(&headers, &body)?;
-        let mut f = Fields::new(&body);
-        let new = NewBackend {
-            name: validated("name", fields::backend_name(&f.required_string("name")?))?,
-            backend_id: validated("backend_id", fields::backend_id(&f.string("backend_id")?.unwrap_or_default()))?,
-            upstream_url: validated(
-                "upstream_url",
-                fields::upstream_url(&f.string("upstream_url")?.unwrap_or_default()),
-            )?,
-            is_active: f.boolean("is_active")?.unwrap_or(true),
-        };
-        f.finish()?;
-        let id = db::create_backend(&s.pool, &new, None).await.map_err(duplicate)?;
-        let view = db::get_view(&s.pool, id).await?.ok_or_else(ApiError::not_found)?;
-        tracing::info!(prefix_key = %view.prefix_key, name = %view.name, "backend created");
-        let mut r = data_with_meta(StatusCode::CREATED, view, json!({ "nginx_map": regenerate(&s).await }));
-        if let Ok(location) = HeaderValue::from_str(&format!("{API}/backends/{id}")) {
-            r.headers_mut().insert(header::LOCATION, location);
+pub(super) async fn get_one(State(s): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    tri!(authorize(&s, &headers, None).await);
+    let Some(id) = parse_id(&id) else { return not_found("Backend") };
+    match db!(backend_db::get_view(&s.pool, id).await) {
+        Some(b) => Json(b).into_response(),
+        None => not_found("Backend"),
+    }
+}
+
+pub(super) async fn create(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let data = tri!(authorize_with_body(&s, &headers, &body).await);
+    let name = tri!(name_field(&data, true)).unwrap_or_default();
+    let upstream_url = tri!(url_field(&data)).unwrap_or_default();
+    let is_active = tri!(opt_bool(&data, "is_active")).unwrap_or(true);
+    let version = tri!(opt_int(&data, "computer_sync_version", i32::MIN as i64, i32::MAX as i64)).unwrap_or(0);
+
+    // prefix_key is generated, as in the Django admin (10 characters a-z0-9). Retry on the rare clash
+    // (with the database or with a key already declared in the static backends.map).
+    for _ in 0..5 {
+        let key = backend_db::random_prefix_key(10);
+        if s.maps.git_has_key(&key) {
+            continue;
         }
-        Ok(r)
-    })
-    .await
-}
-
-/// `PATCH /admin/api/backends/{id}`: any of `name`, `backend_id`, `upstream_url` (`""` = not routed), `is_active`.
-pub async fn update(State(s): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>, body: Bytes) -> Response {
-    guarded(&s, &headers, || async {
-        let body = json_body(&headers, &body)?;
-        let mut f = Fields::new(&body);
-        let patch = BackendPatch {
-            name: f.string("name")?.map(|n| validated("name", fields::backend_name(&n))).transpose()?,
-            backend_id: f.string("backend_id")?.map(|b| validated("backend_id", fields::backend_id(&b))).transpose()?,
-            upstream_url: f
-                .string("upstream_url")?
-                .map(|u| validated("upstream_url", fields::upstream_url(&u)))
-                .transpose()?,
-            is_active: f.boolean("is_active")?,
-        };
-        f.finish()?;
-        if !db::update_backend(&s.pool, id, &patch).await.map_err(duplicate)? {
-            return Err(ApiError::not_found());
+        match backend_db::create(&s.pool, &key, &name, is_active, version, &upstream_url).await {
+            Ok(id) => {
+                tracing::info!(id, prefix_key = %key, name = %name, "backend created");
+                let view = db!(backend_db::get_view(&s.pool, id).await);
+                let map = refresh_nginx_map(&s).await;
+                let body = with_map(serde_json::to_value(view).unwrap_or(Value::Null), map);
+                return (StatusCode::CREATED, Json(body)).into_response();
+            }
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => continue,
+            Err(e) => return db_error(e),
         }
-        let view = db::get_view(&s.pool, id).await?.ok_or_else(ApiError::not_found)?;
-        tracing::info!(prefix_key = %view.prefix_key, "backend updated");
-        Ok(data_with_meta(StatusCode::OK, view, json!({ "nginx_map": regenerate(&s).await })))
-    })
-    .await
+    }
+    detail(StatusCode::INTERNAL_SERVER_ERROR, "Could not generate a unique prefix_key.")
 }
 
-/// `DELETE /admin/api/backends/{id}`: the backend, its claims and cursors.
-pub async fn delete(State(s): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
-    guarded(&s, &headers, || async {
-        if !db::delete_backend(&s.pool, id).await? {
-            return Err(ApiError::not_found());
+pub(super) async fn update(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let data = tri!(authorize_with_body(&s, &headers, &body).await);
+    let Some(id) = parse_id(&id) else { return not_found("Backend") };
+    let name = tri!(name_field(&data, false));
+    let upstream_url = tri!(url_field(&data));
+    let is_active = tri!(opt_bool(&data, "is_active"));
+    let version = tri!(opt_int(&data, "computer_sync_version", i32::MIN as i64, i32::MAX as i64));
+
+    if let Some(url) = upstream_url.as_deref().filter(|u| !u.is_empty()) {
+        if let Some(key) = db!(backend_db::backend_prefix_key(&s.pool, id).await) {
+            if s.maps.git_has_key(&key) {
+                return field_error(
+                    "upstream_url",
+                    format!("{key} is listed in the static backends.map. Remove that line from the file first, then set the URL here. ({url})"),
+                );
+            }
         }
-        tracing::warn!(id, "backend deleted");
-        regenerate(&s).await;
-        Ok(no_content())
-    })
-    .await
+    }
+
+    let changed =
+        db!(backend_db::update(&s.pool, id, name.as_deref(), is_active, version, upstream_url.as_deref()).await);
+    if !changed {
+        return not_found("Backend");
+    }
+    tracing::info!(id, "backend updated");
+    let view = db!(backend_db::get_view(&s.pool, id).await);
+    let map = refresh_nginx_map(&s).await;
+    Json(with_map(serde_json::to_value(view).unwrap_or(Value::Null), map)).into_response()
 }
 
-async fn claims_of(s: &AppState, id: i64, q: &HashMap<String, String>, kind: Kind) -> ApiResult {
-    if let Some(unknown) = q.keys().find(|k| !matches!(k.as_str(), "search" | "limit")) {
-        return Err(ApiError::field(unknown, "unknown_parameter", "Unknown query parameter."));
+pub(super) async fn delete(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tri!(authorize_with_body(&s, &headers, &body).await);
+    let Some(id) = parse_id(&id) else { return not_found("Backend") };
+    let counts = db!(backend_db::delete(&s.pool, id).await);
+    if counts.backend == 0 {
+        return not_found("Backend");
+    }
+    tracing::info!(id, users = counts.users, agents = counts.agents, "backend deleted");
+    let map = refresh_nginx_map(&s).await;
+    Json(json!({"deleted": counts, "nginx_map": map})).into_response()
+}
+
+async fn list_mappings(s: &AppState, kind: Kind, id: &str, q: &HashMap<String, String>) -> Response {
+    let Some(id) = parse_id(id) else { return not_found("Backend") };
+    if db!(backend_db::get_view(&s.pool, id).await).is_none() {
+        return not_found("Backend");
     }
     let search = q.get("search").map(|v| v.trim()).filter(|v| !v.is_empty());
-    let limit = match q.get("limit") {
-        None => 500,
-        Some(v) => match v.trim().parse::<i64>() {
-            Ok(n) if (1..=5000).contains(&n) => n,
-            _ => return Err(ApiError::field("limit", "out_of_range", "Must be between 1 and 5000.")),
-        },
+    let active = match q.get("active").map(|v| v.trim().to_ascii_lowercase()) {
+        None => None,
+        Some(v) if v.is_empty() || v == "all" => None,
+        Some(v) => Some(matches!(v.as_str(), "true" | "1" | "yes" | "on")),
     };
-    db::get_view(&s.pool, id).await?.ok_or_else(ApiError::not_found)?;
-    let (total, items) = claims::list(&s.pool, kind, id, search, limit).await?;
-    Ok(data_with_meta(StatusCode::OK, items, json!({ "total": total })))
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(500).clamp(1, 5000);
+    let (total, items) = db!(mappings::list_mappings(&s.pool, kind, id, search, active, limit).await);
+    Json(json!({"total": total, "count": items.len(), "items": items})).into_response()
 }
 
-/// `GET /admin/api/backends/{id}/users?search=&limit=`
-pub async fn users(
+pub(super) async fn list_users(
     State(s): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    guarded(&s, &headers, || claims_of(&s, id, &q, Kind::Users)).await
+    tri!(authorize(&s, &headers, None).await);
+    list_mappings(&s, Kind::Users, &id, &q).await
 }
 
-/// `GET /admin/api/backends/{id}/agents?search=&limit=`
-pub async fn agents(
+pub(super) async fn list_agents(
     State(s): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
-    guarded(&s, &headers, || claims_of(&s, id, &q, Kind::Agents)).await
+    tri!(authorize(&s, &headers, None).await);
+    list_mappings(&s, Kind::Agents, &id, &q).await
 }

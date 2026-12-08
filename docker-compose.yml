@@ -1,0 +1,60 @@
+# Local / dev: PostgreSQL + Tenant Resolver + Nginx.
+#   cp .env.example .env      # then edit
+#   docker compose up -d --build
+# Admin: http://localhost:8080/admin/
+
+services:
+  # postgres:
+  #   image: postgres:16-alpine
+  #   container_name: tenant_postgres
+  #   environment:
+  #     POSTGRES_USER: ${POSTGRES_USER:-tenant}
+  #     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tenant}
+  #     POSTGRES_DB: ${POSTGRES_DB:-tenant_resolver}
+  #   volumes:
+  #     - pgdata:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+  #     interval: 5s
+  #     timeout: 3s
+  #     retries: 20
+  #   restart: unless-stopped
+
+  tenant_resolver:
+    build: .
+    container_name: tenant_resolver
+    env_file: .env
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8000
+      NGINX_MAP_FILE: /nginx-tenants/backends.map
+      NGINX_ADMIN_DIR: /nginx-admin
+    volumes:
+      - ./deploy/nginx/local/tenants:/nginx-tenants:ro    # static backends.map (read-only, normally empty)
+      - nginx_admin:/nginx-admin                          # generated map, shared with nginx
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # depends_on:
+      # postgres:
+      #   condition: service_healthy
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: nginx
+    command: ["sh", "/etc/nginx/watch-maps.sh"]           # nginx + auto reload when a map changes
+    ports:
+      - "${HOST_PORT:-8080}:80"
+    volumes:
+      - ./deploy/nginx/local/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/local/tenants:/etc/nginx/tenants:ro
+      - ./deploy/nginx/watch-maps.sh:/etc/nginx/watch-maps.sh:ro
+      - nginx_admin:/etc/nginx/tenants-admin
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - tenant_resolver
+    restart: unless-stopped
+
+volumes:
+  # pgdata:
+  nginx_admin:

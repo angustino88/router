@@ -1,135 +1,112 @@
-//! Admin authentication: one account from the environment, sent as HTTP Basic credentials.
+//! Admin authentication: the single account from `.env` (`ADMIN_USERNAME` / `ADMIN_PASSWORD`),
+//! sent as HTTP Basic auth or as `"username"` / `"password"` fields in the request body.
 
 use std::{sync::Arc, time::Duration};
 
 use axum::{
+    body::Bytes,
     extract::State,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use base64::Engine;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    http::api::{data, ApiError, ApiResult},
+    http::drf::{detail, request_data},
     state::AppState,
 };
 
-#[derive(Clone)]
+// ------------------------------------------------------------------ auth
 pub struct AdminAccount {
     pub username: String,
     pub password: String,
 }
 
-impl std::fmt::Debug for AdminAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdminAccount").field("username", &self.username).finish_non_exhaustive()
-    }
-}
-
-/// `(username, password)` from `Authorization: Basic ...`.
 fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, encoded) = value.trim().split_once(' ')?;
+    let (scheme, encoded) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
     let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
-    let (u, p) = String::from_utf8(decoded).ok()?.split_once(':').map(|(u, p)| (u.to_string(), p.to_string()))?;
-    Some((u, p))
+    let text = String::from_utf8(decoded).ok()?;
+    let (u, p) = text.split_once(':')?;
+    Some((u.to_string(), p.to_string()))
 }
 
-fn equal(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
+fn body_credentials(data: Option<&Map<String, Value>>) -> Option<(String, String)> {
+    let d = data?;
+    let u = d.get("username")?.as_str()?;
+    let p = d.get("password")?.as_str()?;
+    Some((u.to_string(), p.to_string()))
 }
 
-/// An authentication failure: `401` with a Basic challenge. The admin page sends `X-Requested-With`, which
-/// suppresses the challenge so the browser does not open its own sign-in dialog.
-pub struct Unauthorized {
-    challenge: bool,
-}
-
-impl IntoResponse for Unauthorized {
-    fn into_response(self) -> Response {
-        let mut r =
-            ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid username or password.").into_response();
-        if self.challenge {
-            r.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"router-admin\", charset=\"UTF-8\""),
-            );
-        }
-        r
-    }
-}
-
-/// Error of [`authorize`]: `401` or `503` (admin disabled).
-pub enum AuthError {
-    Unauthorized(Unauthorized),
-    Disabled,
-}
-
-impl IntoResponse for AuthError {
-    fn into_response(self) -> Response {
-        match self {
-            AuthError::Unauthorized(u) => u.into_response(),
-            AuthError::Disabled => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "admin_disabled",
-                "The admin account is not configured (ADMIN_USERNAME, ADMIN_PASSWORD).",
-            )
-            .into_response(),
-        }
-    }
-}
-
-/// Checks the admin credentials. Returns the username.
-pub async fn authorize(s: &AppState, headers: &HeaderMap) -> Result<String, AuthError> {
-    let Some(account) = &s.admin else { return Err(AuthError::Disabled) };
-    let challenge = !headers.contains_key("x-requested-with");
-    let Some((user, pass)) = basic_credentials(headers) else {
-        return Err(AuthError::Unauthorized(Unauthorized { challenge }));
+/// Checks the admin account. Basic auth wins over body fields when both are sent.
+pub(super) async fn authorize(
+    s: &AppState,
+    headers: &HeaderMap,
+    data: Option<&Map<String, Value>>,
+) -> Result<(), Response> {
+    let Some(account) = &s.admin else {
+        return Err(detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Admin is disabled. Set ADMIN_USERNAME and ADMIN_PASSWORD in .env and restart.",
+        ));
     };
-    // Evaluate both comparisons: no early exit on the username.
-    if !(equal(&user, &account.username) & equal(&pass, &account.password)) {
-        tracing::warn!(username = %user, "admin sign-in failed");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        return Err(AuthError::Unauthorized(Unauthorized { challenge }));
+    let Some((user, pass)) = basic_credentials(headers).or_else(|| body_credentials(data)) else {
+        return Err(detail(StatusCode::UNAUTHORIZED, "Authentication credentials were not provided."));
+    };
+    let ok_user = user.as_bytes().ct_eq(account.username.as_bytes());
+    let ok_pass = pass.as_bytes().ct_eq(account.password.as_bytes());
+    if bool::from(ok_user & ok_pass) {
+        return Ok(());
     }
-    Ok(user)
+    tracing::warn!(user = %user, "admin login failed");
+    // Slows down password guessing a little.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Err(detail(StatusCode::UNAUTHORIZED, "Invalid username or password."))
 }
 
-/// Runs `handler` for an authorized admin request.
-pub async fn guarded<F, Fut>(s: &AppState, headers: &HeaderMap, handler: F) -> Response
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = ApiResult>,
-{
-    match authorize(s, headers).await {
-        Ok(_) => handler().await.unwrap_or_else(IntoResponse::into_response),
-        Err(e) => e.into_response(),
-    }
+/// Parses the body (JSON or form) and checks credentials from header or body.
+pub(super) async fn authorize_with_body(
+    s: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Map<String, Value>, Response> {
+    let data = request_data(headers, body)?;
+    authorize(s, headers, Some(&data)).await?;
+    Ok(data)
 }
 
-/// `GET /admin/api/session`: checks the credentials and returns the account name.
-pub async fn session(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    match authorize(&s, &headers).await {
-        Ok(username) => data(StatusCode::OK, json!({ "username": username })),
-        Err(e) => e.into_response(),
-    }
+// ------------------------------------------------------------------ handlers
+pub(super) async fn login(State(s): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    tri!(authorize_with_body(&s, &headers, &body).await);
+    let username = s.admin.as_ref().map(|a| a.username.clone()).unwrap_or_default();
+    Json(json!({"ok": true, "username": username})).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     #[test]
-    fn basic_header() {
+    fn basic_auth_parsing() {
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic YWRtaW46cDpx"));
-        assert_eq!(basic_credentials(&h), Some(("admin".into(), "p:q".into())));
-        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+        // admin:p:ss  (password may contain ':')
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic YWRtaW46cDpzcw=="));
+        assert_eq!(basic_credentials(&h), Some(("admin".to_string(), "p:ss".to_string())));
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
         assert_eq!(basic_credentials(&h), None);
+    }
+
+    #[test]
+    fn body_credential_fields() {
+        let d = json!({"username": "admin", "password": "x", "name": "B"});
+        assert_eq!(body_credentials(d.as_object()), Some(("admin".to_string(), "x".to_string())));
+        assert_eq!(body_credentials(json!({"username": "a"}).as_object()), None);
     }
 }
