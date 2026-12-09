@@ -39,7 +39,7 @@ flowchart LR
 ├── README.md
 ├── Cargo.toml, Cargo.lock, rustfmt.toml   ← Rust project
 ├── Dockerfile, .dockerignore              ← Tenant Resolver image
-├── docker-compose.yml                     ← local (external PostgreSQL)
+├── docker-compose.dev.yml                 ← local / dev (external PostgreSQL)
 ├── docker-compose.production.yml          ← production (external PostgreSQL, HTTPS)
 ├── .env.example                           ← configuration template, copy to .env
 ├── secrets/sync-tokens/                   ← one sync token file per backend (not in git)
@@ -92,8 +92,8 @@ Requirements: Docker Engine + Docker Compose v2, and a reachable PostgreSQL. The
 ```bash
 cp .env.example .env
 # Edit .env: at least ADMIN_PASSWORD and DATABASE_URL
-docker compose up -d --build
-docker compose logs -f tenant_resolver nginx     # follow logs, Ctrl+C to quit
+docker compose -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.dev.yml logs -f tenant_resolver nginx     # follow logs, Ctrl+C to quit
 ```
 
 The compose files do **not** start a PostgreSQL container. Point `DATABASE_URL` at an existing database;
@@ -114,8 +114,8 @@ Sign in with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`.
 
 ## 4. The `.env` file
 
-All configuration lives in `.env`. **After editing, run `docker compose up -d`**: Compose sees the change and recreates the container.
-(If nothing changes, run `docker compose up -d --force-recreate tenant_resolver`.)
+All configuration lives in `.env`. **After editing, run `docker compose -f docker-compose.dev.yml up -d`**: Compose sees the change and recreates the container.
+(If nothing changes, run `docker compose -f docker-compose.dev.yml up -d --force-recreate tenant_resolver`.)
 
 | Variable | Required | Meaning |
 |---|---|---|
@@ -156,7 +156,7 @@ The Router reads the file on **every** sync request: creating or rotating a toke
    ```bash
    # With Docker (no database needed)
    mkdir -p secrets/sync-tokens
-   docker compose run --rm --no-deps -v ./secrets/sync-tokens:/out \
+   docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
        tenant_resolver sync-token create qlporzk7ct --dir /out
 
    # Or with a local build
@@ -167,19 +167,19 @@ The Router reads the file on **every** sync request: creating or rotating a toke
      `sudo chown -R 65532:65532 secrets/sync-tokens`
    - **Windows Git Bash:** prefix the docker command with `MSYS_NO_PATHCONV=1`, otherwise Git Bash rewrites `/out` into a Windows path.
 3. Put the printed SHA-256 into the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` and restart that backend.
-4. Within one long-poll cycle the Router syncs the backend. Check the "Run history" tab or `docker compose logs -f tenant_resolver`.
+4. Within one long-poll cycle the Router syncs the backend. Check the "Run history" tab or `docker compose -f docker-compose.dev.yml logs -f tenant_resolver`.
 
 Print the hash of an existing token again:
 
 ```bash
-docker compose run --rm --no-deps -v ./secrets/sync-tokens:/out \
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
     tenant_resolver sync-token hash qlporzk7ct --dir /out
 ```
 
 ### 5.2 Rotate a token
 
 ```bash
-docker compose run --rm --no-deps -v ./secrets/sync-tokens:/out \
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
     tenant_resolver sync-token create qlporzk7ct --dir /out --force
 ```
 
@@ -338,7 +338,7 @@ The OpenAPI 3.1 document is generated from the `api-contracts` package (`src/ope
 
 ```bash
 # Option 1: write to a file (no database needed)
-docker compose run --rm --no-deps tenant_resolver openapi > openapi.json
+docker compose -f docker-compose.dev.yml run --rm --no-deps tenant_resolver openapi > openapi.json
 
 # Option 2: over HTTP (admin account needed)
 curl -u admin:password http://localhost:8080/openapi.json -o openapi.json
@@ -407,18 +407,18 @@ The `django_celery_beat_*` tables still hold the old schedule.
 
 ## 9. Daily operations
 
-| Task | Command (production: add `-f docker-compose.production.yml`) |
+| Task | Command (production: use `-f docker-compose.production.yml` instead of `-f docker-compose.dev.yml`) |
 |---|---|
-| Logs | `docker compose logs -f tenant_resolver` |
-| Restart | `docker compose restart tenant_resolver` |
-| Update code | `git pull && docker compose up -d --build` |
-| Change admin password | edit `.env` → `docker compose up -d` |
+| Logs | `docker compose -f docker-compose.dev.yml logs -f tenant_resolver` |
+| Restart | `docker compose -f docker-compose.dev.yml restart tenant_resolver` |
+| Update code | `git pull && docker compose -f docker-compose.dev.yml up -d --build` |
+| Change admin password | edit `.env` → `docker compose -f docker-compose.dev.yml up -d` |
 | Add / edit / delete backend | admin page (nginx reloads by itself) |
-| Create / rotate a backend sync token | `docker compose run --rm --no-deps -v ./secrets/sync-tokens:/out tenant_resolver sync-token create <prefix_key> --dir /out [--force]` |
+| Create / rotate a backend sync token | `docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out tenant_resolver sync-token create <prefix_key> --dir /out [--force]` |
 | Force nginx reload | admin page, Nginx tab, **Force reload nginx** |
-| See whether nginx reloaded | `docker compose logs -f nginx` (lines `[watch-maps]`) |
-| Run a sync from the command line | `docker compose exec tenant_resolver tenant-resolver sync-users` (or `sync-agents`) |
-| Health | `docker compose ps` (STATUS must be `healthy`) |
+| See whether nginx reloaded | `docker compose -f docker-compose.dev.yml logs -f nginx` (lines `[watch-maps]`) |
+| Run a sync from the command line | `docker compose -f docker-compose.dev.yml exec tenant_resolver tenant-resolver sync-users` (or `sync-agents`) |
+| Health | `docker compose -f docker-compose.dev.yml ps` (STATUS must be `healthy`) |
 
 **One** running instance is enough. With several instances the scheduled sync still never runs twice (the database lets only one instance claim each scheduled run),
 but "Run now" may run in parallel on different instances.
@@ -429,8 +429,8 @@ but "Run now" may run in parallel on different instances.
 
 | Symptom | Usual cause | Fix |
 |---|---|---|
-| Admin says "Admin is disabled..." (503) | `ADMIN_USERNAME` or `ADMIN_PASSWORD` missing | add them to `.env`, then `docker compose up -d` |
-| Correct password still gives 401 | `.env` edited but the container was not recreated | `docker compose up -d --force-recreate tenant_resolver` |
+| Admin says "Admin is disabled..." (503) | `ADMIN_USERNAME` or `ADMIN_PASSWORD` missing | add them to `.env`, then `docker compose -f docker-compose.dev.yml up -d` |
+| Correct password still gives 401 | `.env` edited but the container was not recreated | `docker compose -f docker-compose.dev.yml up -d --force-recreate tenant_resolver` |
 | `/routing/resolve/user` always answers "Microsoft Token is invalid or expired" | Microsoft unreachable (proxy/CA), wrong `AAD_AUDIENCE`, or expired token | look for `JWKS refresh failed` in the log; set `HTTPS_PROXY` if the network needs it |
 | Sync error `Could not fetch ... for <prefix_key>` | backend has no URL, wrong URL, or wrong `NGINX_INTERNAL_BASE_URL` | check the Nginx tab; production must be `http://nginx:8080` |
 | Sync answers 401/403 for one backend | missing or wrong token file, or the hash on the backend does not match | check `secrets/sync-tokens/<prefix_key>` exists and is readable by user 65532; compare `sync-token hash <prefix_key>` with the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` |

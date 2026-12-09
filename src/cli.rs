@@ -1,4 +1,4 @@
-//! Maintenance commands (run inside the container with `docker compose exec tenant_resolver tenant-resolver ...`),
+//! Maintenance commands (run inside the container with `docker compose -f docker-compose.dev.yml exec tenant_resolver tenant-resolver ...`),
 //! and the `sync-token` helper, which needs no database.
 
 use std::{

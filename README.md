@@ -10,9 +10,9 @@ Add a backend on the admin page (with its URL) and nginx picks it up by itself. 
 
 ```bash
 cp .env.example .env                                   # set ADMIN_PASSWORD, DATABASE_URL...
-docker compose up -d --build
+docker compose -f docker-compose.dev.yml up -d --build
 # http://localhost:8080/admin/
-docker compose run --rm --no-deps -v ./secrets/sync-tokens:/out \
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
     tenant_resolver sync-token create <prefix_key> --dir /out   # sync token for one backend
 ```
 
