@@ -1,5 +1,5 @@
-//! Schedules (`rust_periodic_task`, replaces django_celery_beat) and run history
-//! (`rust_task_run`, replaces the Celery result backend).
+//! Schedules (`periodic_task`, replaces django_celery_beat) and run history
+//! (`task_run`, replaces the Celery result backend).
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ pub struct Schedule {
 
 pub async fn list_schedules(pool: &PgPool) -> Result<Vec<Schedule>, sqlx::Error> {
     let rows: Vec<(String, bool, i32, Option<String>, String)> = sqlx::query_as(&format!(
-        "SELECT name, enabled, interval_secs, {}, {} FROM rust_periodic_task ORDER BY name",
+        "SELECT name, enabled, interval_secs, {}, {} FROM periodic_task ORDER BY name",
         ts("last_run_at"),
         ts("updated_at")
     ))
@@ -44,7 +44,7 @@ pub async fn update_schedule(
     interval_secs: Option<i32>,
 ) -> Result<bool, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE rust_periodic_task
+        "UPDATE periodic_task
             SET enabled = COALESCE($2, enabled), interval_secs = COALESCE($3, interval_secs), updated_at = now()
           WHERE name = $1",
     )
@@ -60,12 +60,12 @@ const DUE: &str =
     "enabled AND (last_run_at IS NULL OR last_run_at <= now() - make_interval(secs => interval_secs::double precision))";
 
 pub async fn due_schedules(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(&format!("SELECT name FROM rust_periodic_task WHERE {DUE} ORDER BY name")).fetch_all(pool).await
+    sqlx::query_scalar(&format!("SELECT name FROM periodic_task WHERE {DUE} ORDER BY name")).fetch_all(pool).await
 }
 
 /// Atomically marks a due schedule as started. Only one caller (even across replicas) gets `true`.
 pub async fn claim_schedule(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    let r = sqlx::query(&format!("UPDATE rust_periodic_task SET last_run_at = now() WHERE name = $1 AND {DUE}"))
+    let r = sqlx::query(&format!("UPDATE periodic_task SET last_run_at = now() WHERE name = $1 AND {DUE}"))
         .bind(name)
         .execute(pool)
         .await?;
@@ -80,7 +80,7 @@ pub async fn seed_schedule(
     celery_task: Option<&str>,
     default_secs: i32,
 ) -> Result<(), sqlx::Error> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rust_periodic_task WHERE name = $1)")
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM periodic_task WHERE name = $1)")
         .bind(name)
         .fetch_one(pool)
         .await?;
@@ -96,7 +96,7 @@ pub async fn seed_schedule(
         None => (true, default_secs.max(1), "default"),
     };
     sqlx::query(
-        "INSERT INTO rust_periodic_task (name, enabled, interval_secs) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
+        "INSERT INTO periodic_task (name, enabled, interval_secs) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
     )
     .bind(name)
     .bind(enabled)
@@ -143,7 +143,7 @@ async fn celery_beat_interval(pool: &PgPool, celery_task: &str) -> Option<(bool,
 
 // ------------------------------------------------------------------ task runs (Celery results)
 pub async fn insert_run(pool: &PgPool, task: &str, trigger: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("INSERT INTO rust_task_run (task, trigger, status) VALUES ($1, $2, 'running') RETURNING id")
+    sqlx::query_scalar("INSERT INTO task_run (task, trigger, status) VALUES ($1, $2, 'running') RETURNING id")
         .bind(task)
         .bind(trigger)
         .fetch_one(pool)
@@ -158,7 +158,7 @@ pub async fn finish_run(
     error: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE rust_task_run SET status = $2, finished_at = now(), result = $3::text::jsonb, error = $4 WHERE id = $1",
+        "UPDATE task_run SET status = $2, finished_at = now(), result = $3::text::jsonb, error = $4 WHERE id = $1",
     )
     .bind(id)
     .bind(status)
@@ -172,8 +172,8 @@ pub async fn finish_run(
 /// Keeps the newest `keep` runs of a task.
 pub async fn prune_runs(pool: &PgPool, task: &str, keep: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "DELETE FROM rust_task_run WHERE task = $1 AND id < (
-            SELECT min(id) FROM (SELECT id FROM rust_task_run WHERE task = $1 ORDER BY id DESC LIMIT $2) newest)",
+        "DELETE FROM task_run WHERE task = $1 AND id < (
+            SELECT min(id) FROM (SELECT id FROM task_run WHERE task = $1 ORDER BY id DESC LIMIT $2) newest)",
     )
     .bind(task)
     .bind(keep)
@@ -185,7 +185,7 @@ pub async fn prune_runs(pool: &PgPool, task: &str, keep: i64) -> Result<(), sqlx
 /// Runs left as 'running' by a previous process (crash / restart).
 pub async fn mark_interrupted_runs(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE rust_task_run SET status = 'failed', finished_at = now(), error = 'interrupted (service restarted)'
+        "UPDATE task_run SET status = 'failed', finished_at = now(), error = 'interrupted (service restarted)'
           WHERE status = 'running'",
     )
     .execute(pool)
@@ -209,7 +209,7 @@ fn run_select() -> String {
         "SELECT id, task, trigger, status, {}, {},
                 (EXTRACT(EPOCH FROM (finished_at - started_at)) * 1000)::float8,
                 result::text, error
-           FROM rust_task_run",
+           FROM task_run",
         ts("started_at"),
         ts("finished_at")
     )

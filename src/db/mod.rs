@@ -1,7 +1,10 @@
 //! PostgreSQL access.
 //!
-//! * Django tables, kept compatible: `tenant_backend`, `tenant_usertenantresolver`, `tenant_agenttenantresolver`.
-//! * Own tables: `rust_periodic_task` (schedules) and `rust_task_run` (run history).
+//! * Routing tables: `backend`, `user_route`, `agent_route`, `sync_cursor`.
+//! * Jobs: `periodic_task` (schedules) and `task_run` (run history).
+//!
+//! [`migrate`] runs `schema.sql`, which also renames the tables of older databases
+//! (`tenant_*`, `rust_*`) to these names.
 //!
 //! Submodules by feature: [`routing`] (lookups for the public API), [`backends`] (backend CRUD),
 //! [`mappings`] (sync snapshots and mapping views), [`jobs`] (schedules and run history).
@@ -47,17 +50,17 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 /// Which resolver table a routing stream is applied to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `tenant_usertenantresolver (user_id = routing key; display_name unused)`
+    /// `user_route (user_id = routing key; display_name unused)`
     Users,
-    /// `tenant_agenttenantresolver (agent_id = agent UUID, sku unused)`
+    /// `agent_route (agent_id = agent UUID, sku unused)`
     Agents,
 }
 
 impl Kind {
     pub(crate) fn sql(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Kind::Users => ("tenant_usertenantresolver", "user_id", "display_name"),
-            Kind::Agents => ("tenant_agenttenantresolver", "agent_id", "sku"),
+            Kind::Users => ("user_route", "user_id", "display_name"),
+            Kind::Agents => ("agent_route", "agent_id", "sku"),
         }
     }
 
@@ -82,7 +85,7 @@ pub(crate) async fn test_pool() -> Option<PgPool> {
     let pool = PgPool::connect(&url).await.expect("connect TEST_DATABASE_URL");
     migrate(&pool).await.unwrap();
     sqlx::raw_sql(
-        "TRUNCATE rust_sync_cursor, tenant_usertenantresolver, tenant_agenttenantresolver, tenant_backend, rust_task_run RESTART IDENTITY CASCADE",
+        "TRUNCATE sync_cursor, user_route, agent_route, backend, task_run RESTART IDENTITY CASCADE",
     )
     .execute(&pool)
     .await

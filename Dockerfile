@@ -1,4 +1,4 @@
-# Tenant Resolver image. Build from the repository root:  docker build -t tenant-resolver .
+# Router image. Build from the repository root:  docker build -t router .
 FROM rust:1.91-bookworm AS build
 WORKDIR /app
 # Dependency layer, cached until Cargo.toml / Cargo.lock change.
@@ -18,9 +18,9 @@ COPY deploy/certs/*.crt /usr/local/share/ca-certificates/
 RUN update-ca-certificates
 # Shared with the nginx container (generated map, reload requests). A new Docker volume copies this ownership.
 RUN mkdir -p /nginx-admin && chown 65532:65532 /nginx-admin
-COPY --from=build /app/target/release/tenant-resolver /usr/local/bin/tenant-resolver
+COPY --from=build /app/target/release/router /usr/local/bin/router
 USER 65532:65532
 EXPOSE 8000
-HEALTHCHECK --interval=10s --timeout=4s --start-period=20s --retries=3 CMD ["tenant-resolver", "healthcheck"]
-ENTRYPOINT ["tenant-resolver"]
+HEALTHCHECK --interval=10s --timeout=4s --start-period=20s --retries=3 CMD ["router", "healthcheck"]
+ENTRYPOINT ["router"]
 CMD ["serve"]

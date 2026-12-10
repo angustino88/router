@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sqlx::PgPool;
 
-use crate::{admin::AdminAccount, jobs::Runner, nginx::NginxMaps, routing::aad::Aad};
+use crate::{admin::AdminAccount, jobs::Runner, nginx::NginxMaps, routing::aad::Aad, sync_tokens::SyncTokens};
 
 pub struct AppState {
     pub pool: PgPool,
@@ -18,4 +18,6 @@ pub struct AppState {
     pub maps: Arc<NginxMaps>,
     /// `SYNC_ENABLED`: whether the scheduler starts jobs on its own.
     pub scheduler_enabled: bool,
+    /// Per-backend sync token files (`ROUTING_SYNC_TOKENS_DIR`) and the hashes the admin page still shows.
+    pub sync_tokens: SyncTokens,
 }

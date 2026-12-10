@@ -24,7 +24,7 @@ pub struct ApplyCounts {
 
 pub async fn get_cursor(pool: &PgPool, backend_id: i64, kind: Kind) -> Result<Option<Cursor>, sqlx::Error> {
     let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT epoch, version FROM rust_sync_cursor WHERE backend_id = $1 AND entity = $2")
+        sqlx::query_as("SELECT epoch, version FROM sync_cursor WHERE backend_id = $1 AND entity = $2")
             .bind(backend_id)
             .bind(kind.entity())
             .fetch_optional(pool)
@@ -45,7 +45,7 @@ async fn lock_cursor(
         .execute(&mut **tx)
         .await?;
     let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT epoch, version FROM rust_sync_cursor WHERE backend_id = $1 AND entity = $2 FOR UPDATE")
+        sqlx::query_as("SELECT epoch, version FROM sync_cursor WHERE backend_id = $1 AND entity = $2 FOR UPDATE")
             .bind(backend_id)
             .bind(kind.entity())
             .fetch_optional(&mut **tx)
@@ -60,7 +60,7 @@ async fn save_cursor(
     c: &Cursor,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO rust_sync_cursor (backend_id, entity, epoch, version, updated_at) VALUES ($1, $2, $3, $4, now())
+        "INSERT INTO sync_cursor (backend_id, entity, epoch, version, updated_at) VALUES ($1, $2, $3, $4, now())
          ON CONFLICT (backend_id, entity) DO UPDATE SET epoch = EXCLUDED.epoch, version = EXCLUDED.version, updated_at = now()",
     )
     .bind(backend_id)
@@ -70,8 +70,8 @@ async fn save_cursor(
     .execute(&mut **tx)
     .await?;
     if kind == Kind::Agents {
-        // Shown on the admin page as before; the real position is in rust_sync_cursor.
-        sqlx::query("UPDATE tenant_backend SET computer_sync_version = $2 WHERE id = $1")
+        // Shown on the admin page as before; the real position is in sync_cursor.
+        sqlx::query("UPDATE backend SET computer_sync_version = $2 WHERE id = $1")
             .bind(backend_id)
             .bind(c.version.clamp(0, i32::MAX as i64) as i32)
             .execute(&mut **tx)
@@ -318,7 +318,7 @@ mod tests {
             1
         );
         assert_eq!(active_count(&pool, a.id, Kind::Agents).await.unwrap(), 1);
-        let v: i32 = sqlx::query_scalar("SELECT computer_sync_version FROM tenant_backend WHERE id = $1")
+        let v: i32 = sqlx::query_scalar("SELECT computer_sync_version FROM backend WHERE id = $1")
             .bind(a.id)
             .fetch_one(&pool)
             .await

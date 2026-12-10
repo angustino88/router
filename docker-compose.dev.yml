@@ -1,4 +1,4 @@
-# Local / dev: Tenant Resolver + Nginx, using an external PostgreSQL (DATABASE_URL in .env).
+# Local / dev: Router + Nginx, using an external PostgreSQL (DATABASE_URL in .env).
 #   cp .env.example .env      # then edit
 #   docker compose -f docker-compose.dev.yml up -d --build
 # Admin: http://localhost:8080/admin/
@@ -10,7 +10,7 @@ services:
   #   environment:
   #     POSTGRES_USER: ${POSTGRES_USER:-tenant}
   #     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tenant}
-  #     POSTGRES_DB: ${POSTGRES_DB:-tenant_resolver}
+  #     POSTGRES_DB: ${POSTGRES_DB:-router}
   #   volumes:
   #     - pgdata:/var/lib/postgresql/data
   #   healthcheck:
@@ -20,9 +20,9 @@ services:
   #     retries: 20
   #   restart: unless-stopped
 
-  tenant_resolver:
+  router:
     build: .
-    container_name: tenant_resolver
+    container_name: router
     env_file: .env
     environment:
       LISTEN_ADDR: 0.0.0.0:8000
@@ -32,7 +32,7 @@ services:
     volumes:
       - ./deploy/nginx/local/tenants:/nginx-tenants:ro    # static backends.map (read-only, normally empty)
       - nginx_admin:/nginx-admin                          # generated map, shared with nginx
-      - ./secrets/sync-tokens:/run/secrets/sync-tokens:ro # one sync token per backend (sync-token create)
+      - ./secrets/sync-tokens:/run/secrets/sync-tokens    # one sync token per backend (written by the admin page)
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # depends_on:
@@ -54,7 +54,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - tenant_resolver
+      - router
     restart: unless-stopped
 
 volumes:

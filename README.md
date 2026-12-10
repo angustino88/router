@@ -1,19 +1,20 @@
-# Tenant Resolver
+# Router
 
 Routes users and agents to the backend of their department:
 - routing API: `POST /routing/resolve/user` (Microsoft id_token) and `POST /routing/resolve/agent`
 - admin page `/admin/` and admin API `/admin/api/*`
 - user/agent sync from each core backend by long-poll (`/internal/changes`, wait=30), with **one sync token per backend**
-- generated OpenAPI document for Apidog: `tenant-resolver openapi` or `GET /openapi.json`
+- generated OpenAPI document for Apidog: `router openapi` or `GET /openapi.json`
 
-Add a backend on the admin page (with its URL) and nginx picks it up by itself. Replaces the Django + Celery + Redis version.
+Add a backend on the admin page (with its URL): nginx picks it up by itself, and its sync token is created
+at the same time (the SHA-256 for the backend is shown on the page for 2 minutes). Replaces the Django + Celery + Redis version.
 
 ```bash
 cp .env.example .env                                   # set ADMIN_PASSWORD, DATABASE_URL...
 docker compose -f docker-compose.dev.yml up -d --build
 # http://localhost:8080/admin/
-docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
-    tenant_resolver sync-token create <prefix_key> --dir /out   # sync token for one backend
+# Linux only, once: the Router (user 65532) writes the sync token files
+mkdir -p secrets/sync-tokens && sudo chown -R 65532:65532 secrets/sync-tokens
 ```
 
 | Directory | Contents |

@@ -7,7 +7,7 @@
 //!
 //! The document is available as:
 //!
-//! * `tenant-resolver openapi > openapi.json` (no database needed), and
+//! * `router openapi > openapi.json` (no database needed), and
 //! * `GET /openapi.json` (admin credentials required).
 //!
 //! Import either one into Apidog (Import data -> OpenAPI/Swagger, or "Import from URL").
@@ -35,6 +35,7 @@ use crate::{
         routing::Mapping,
     },
     routing::{AGENT_ID_PATH, ID_TOKEN_PATH},
+    sync_tokens::NewTokenHash,
 };
 
 // ------------------------------------------------------------------ errors (DRF shapes)
@@ -140,6 +141,18 @@ pub struct LoginOk {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BackendList {
     pub backends: Vec<BackendView>,
+    pub sync_tokens: SyncTokenState,
+}
+
+/// Sync token files of the backends, as the admin page needs them.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SyncTokenState {
+    /// `false` when ROUTING_SYNC_TOKENS_DIR is not set: the page cannot create tokens.
+    pub enabled: bool,
+    /// prefix_key of the backends without a token file.
+    pub missing: Vec<String>,
+    /// Hashes of tokens created on the page in the last 2 minutes, oldest first.
+    pub shown: Vec<NewTokenHash>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -172,6 +185,25 @@ pub struct BackendWithMap {
     pub users_active: i64,
     pub agents_active: i64,
     pub nginx_map: NginxMapResult,
+}
+
+/// Answer of a backend creation: the backend, the nginx map result, and either the new sync token's hash
+/// (`sync_token`, shown for 2 minutes) or why the token file could not be written (`sync_token_error`).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackendCreated {
+    pub id: i64,
+    pub prefix_key: String,
+    pub name: String,
+    pub is_active: bool,
+    pub computer_sync_version: i32,
+    pub upstream_url: String,
+    pub created: String,
+    pub modified: String,
+    pub users_active: i64,
+    pub agents_active: i64,
+    pub nginx_map: NginxMapResult,
+    pub sync_token: Option<NewTokenHash>,
+    pub sync_token_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -419,10 +451,10 @@ fn operations() -> ContractResult<Vec<Op>> {
         method: "post",
         path: format!("{ADMIN}/backends"),
         id: "adminCreateBackend",
-        summary: "Create a backend (prefix_key is generated)",
+        summary: "Create a backend and its sync token (prefix_key is generated)",
         admin: true,
         contract: OperationContract::from_responses(admin_set(
-            body::<BackendWithMap>(201),
+            body::<BackendCreated>(201),
             vec![("bad_request", bad.clone())],
         )?)
         .request::<BackendCreateRequest>()
@@ -472,6 +504,20 @@ fn operations() -> ContractResult<Vec<Op>> {
             body::<DeleteResult>(200),
             vec![("not_found", error(404))],
         )?))
+        .tags(["admin"])
+        .build()?,
+    });
+    ops.push(Op {
+        method: "post",
+        path: format!("{ADMIN}/backends/{{id}}/sync-token"),
+        id: "adminCreateSyncToken",
+        summary: "Create the sync token of a backend that has none",
+        admin: true,
+        contract: id_param(OperationContract::from_responses(admin_set(
+            body::<NewTokenHash>(201),
+            vec![("not_found", error(404)), ("exists", error(409)), ("write_failed", error(500))],
+        )?))
+        .request::<Credentials>()
         .tags(["admin"])
         .build()?,
     });
@@ -584,7 +630,7 @@ fn operations() -> ContractResult<Vec<Op>> {
 
 /// The complete OpenAPI 3.1 document.
 pub fn document() -> ContractResult<Value> {
-    let mut doc = OpenApiDocument::new("Tenant Resolver", env!("CARGO_PKG_VERSION"));
+    let mut doc = OpenApiDocument::new("Router", env!("CARGO_PKG_VERSION"));
     for op in operations()? {
         let mut extra = Map::new();
         extra.insert("operationId".into(), json!(op.id));
@@ -611,7 +657,7 @@ mod tests {
     use super::*;
     use crate::db::jobs::Schedule;
 
-    const ROUTES: [(&str, &str); 19] = [
+    const ROUTES: [(&str, &str); 20] = [
         ("post", "/routing/resolve/user"),
         ("post", "/routing/resolve/agent"),
         ("get", "/admin/api/session"),
@@ -622,6 +668,7 @@ mod tests {
         ("patch", "/admin/api/backends/{id}"),
         ("put", "/admin/api/backends/{id}"),
         ("delete", "/admin/api/backends/{id}"),
+        ("post", "/admin/api/backends/{id}/sync-token"),
         ("get", "/admin/api/backends/{id}/users"),
         ("get", "/admin/api/backends/{id}/agents"),
         ("get", "/admin/api/nginx"),
@@ -725,7 +772,11 @@ mod tests {
         };
         let mut v = serde_json::to_value(&backend).unwrap();
         v["nginx_map"] = json!({"entries": 1, "changed": true, "skipped": [], "file": "/x"});
-        serde_json::from_value::<BackendWithMap>(v).unwrap();
+        serde_json::from_value::<BackendWithMap>(v.clone()).unwrap();
+        v["sync_token"] =
+            json!(NewTokenHash { prefix_key: "abc".into(), name: "B".into(), sha256: "00".into(), expires_in: 120 });
+        v["sync_token_error"] = Value::Null;
+        serde_json::from_value::<BackendCreated>(v.clone()).unwrap();
         let v = json!({"nginx_map": {"error": "boom"}});
         serde_json::from_value::<NginxMapResult>(v["nginx_map"].clone()).unwrap();
     }

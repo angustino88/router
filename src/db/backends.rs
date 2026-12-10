@@ -1,4 +1,4 @@
-//! `tenant_backend`: used by the sync jobs, the CLI and the admin API.
+//! `backend`: used by the sync jobs, the CLI and the admin API.
 
 use serde::Serialize;
 use sqlx::PgPool;
@@ -25,7 +25,7 @@ const BACKEND_COLS: &str = "id, prefix_key, name, is_active, computer_sync_versi
 
 pub async fn active_backends(pool: &PgPool) -> Result<Vec<Backend>, sqlx::Error> {
     let rows: Vec<BackendRow> =
-        sqlx::query_as(&format!("SELECT {BACKEND_COLS} FROM tenant_backend WHERE is_active ORDER BY id"))
+        sqlx::query_as(&format!("SELECT {BACKEND_COLS} FROM backend WHERE is_active ORDER BY id"))
             .fetch_all(pool)
             .await?;
     Ok(rows.into_iter().map(backend).collect())
@@ -33,12 +33,12 @@ pub async fn active_backends(pool: &PgPool) -> Result<Vec<Backend>, sqlx::Error>
 
 pub async fn all_backends(pool: &PgPool) -> Result<Vec<Backend>, sqlx::Error> {
     let rows: Vec<BackendRow> =
-        sqlx::query_as(&format!("SELECT {BACKEND_COLS} FROM tenant_backend ORDER BY id")).fetch_all(pool).await?;
+        sqlx::query_as(&format!("SELECT {BACKEND_COLS} FROM backend ORDER BY id")).fetch_all(pool).await?;
     Ok(rows.into_iter().map(backend).collect())
 }
 
 pub async fn prefix_key_exists(pool: &PgPool, key: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tenant_backend WHERE prefix_key = $1)")
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM backend WHERE prefix_key = $1)")
         .bind(key)
         .fetch_one(pool)
         .await
@@ -51,7 +51,7 @@ pub async fn insert_backend(
     is_active: bool,
 ) -> Result<Backend, sqlx::Error> {
     let row: BackendRow = sqlx::query_as(&format!(
-        "INSERT INTO tenant_backend (created, modified, prefix_key, name, is_active, computer_sync_version)
+        "INSERT INTO backend (created, modified, prefix_key, name, is_active, computer_sync_version)
          VALUES (now(), now(), $1, $2, $3, 0)
          RETURNING {BACKEND_COLS}"
     ))
@@ -64,7 +64,7 @@ pub async fn insert_backend(
 }
 
 pub async fn set_backend_active(pool: &PgPool, prefix_key: &str, active: bool) -> Result<bool, sqlx::Error> {
-    let r = sqlx::query("UPDATE tenant_backend SET is_active = $2, modified = now() WHERE prefix_key = $1")
+    let r = sqlx::query("UPDATE backend SET is_active = $2, modified = now() WHERE prefix_key = $1")
         .bind(prefix_key)
         .bind(active)
         .execute(pool)
@@ -111,9 +111,9 @@ fn backend_view(r: BackendViewRow) -> BackendView {
 fn backend_select(filter: &str) -> String {
     format!(
         "SELECT b.id, b.prefix_key, b.name, b.is_active, b.computer_sync_version, b.upstream_url, {}, {},
-                (SELECT count(*) FROM tenant_usertenantresolver u WHERE u.backend_id = b.id AND u.is_active),
-                (SELECT count(*) FROM tenant_agenttenantresolver a WHERE a.backend_id = b.id AND a.is_active)
-           FROM tenant_backend b {filter} ORDER BY b.id",
+                (SELECT count(*) FROM user_route u WHERE u.backend_id = b.id AND u.is_active),
+                (SELECT count(*) FROM agent_route a WHERE a.backend_id = b.id AND a.is_active)
+           FROM backend b {filter} ORDER BY b.id",
         ts("b.created"),
         ts("b.modified")
     )
@@ -139,7 +139,7 @@ pub async fn create(
     upstream_url: &str,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO tenant_backend (created, modified, prefix_key, name, is_active, computer_sync_version, upstream_url)
+        "INSERT INTO backend (created, modified, prefix_key, name, is_active, computer_sync_version, upstream_url)
          VALUES (now(), now(), $1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(prefix_key)
@@ -161,7 +161,7 @@ pub async fn update(
     upstream_url: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let r = sqlx::query(
-        "UPDATE tenant_backend
+        "UPDATE backend
             SET name = COALESCE($2, name),
                 is_active = COALESCE($3, is_active),
                 computer_sync_version = COALESCE($4, computer_sync_version),
@@ -189,18 +189,18 @@ pub struct DeleteCounts {
 /// Deletes the backend and its user/agent mappings (Django `on_delete=CASCADE`).
 pub async fn delete(pool: &PgPool, id: i64) -> Result<DeleteCounts, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let users = sqlx::query("DELETE FROM tenant_usertenantresolver WHERE backend_id = $1")
+    let users = sqlx::query("DELETE FROM user_route WHERE backend_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    let agents = sqlx::query("DELETE FROM tenant_agenttenantresolver WHERE backend_id = $1")
+    let agents = sqlx::query("DELETE FROM agent_route WHERE backend_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
     let backend =
-        sqlx::query("DELETE FROM tenant_backend WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected();
+        sqlx::query("DELETE FROM backend WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected();
     if backend == 0 {
         tx.rollback().await?;
         return Ok(DeleteCounts { backend: 0, users: 0, agents: 0 });
@@ -211,13 +211,13 @@ pub async fn delete(pool: &PgPool, id: i64) -> Result<DeleteCounts, sqlx::Error>
 
 /// `(prefix_key, upstream_url)` of active backends that have a URL: the content of the generated nginx map.
 pub async fn routed_backends(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT prefix_key, upstream_url FROM tenant_backend WHERE is_active AND upstream_url <> '' ORDER BY prefix_key")
+    sqlx::query_as("SELECT prefix_key, upstream_url FROM backend WHERE is_active AND upstream_url <> '' ORDER BY prefix_key")
         .fetch_all(pool)
         .await
 }
 
 pub async fn backend_prefix_key(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT prefix_key FROM tenant_backend WHERE id = $1").bind(id).fetch_optional(pool).await
+    sqlx::query_scalar("SELECT prefix_key FROM backend WHERE id = $1").bind(id).fetch_optional(pool).await
 }
 
 // ---------------------------------------------------------------- prefix keys

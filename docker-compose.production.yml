@@ -1,9 +1,9 @@
-# Production: Tenant Resolver + Nginx (HTTPS). PostgreSQL runs on its own server (DATABASE_URL in .env).
+# Production: Router + Nginx (HTTPS). PostgreSQL runs on its own server (DATABASE_URL in .env).
 #   docker compose -f docker-compose.production.yml up -d --build
 # Backends are managed on /admin/ (URL per backend); nginx reloads itself when the generated map changes.
 
 services:
-  tenant_resolver:
+  router:
     build: .
     env_file: .env
     environment:
@@ -14,7 +14,7 @@ services:
     volumes:
       - ./deploy/nginx/production/tenants:/nginx-tenants:ro
       - nginx_admin:/nginx-admin
-      - ./secrets/sync-tokens:/run/secrets/sync-tokens:ro   # one sync token per backend (sync-token create)
+      - ./secrets/sync-tokens:/run/secrets/sync-tokens      # one sync token per backend (written by the admin page; owner 65532)
     restart: unless-stopped
 
   nginx:
@@ -30,7 +30,7 @@ services:
       - ./ssl_certifactes:/etc/nginx/ssl:ro
       - nginx_admin:/etc/nginx/tenants-admin
     depends_on:
-      - tenant_resolver
+      - router
     restart: unless-stopped
 
 volumes:

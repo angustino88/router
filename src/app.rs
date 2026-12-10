@@ -1,6 +1,6 @@
 //! `serve`: wires everything together and runs the HTTP server and the scheduler until SIGTERM.
 
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
@@ -14,6 +14,7 @@ use crate::{
     routing::aad::Aad,
     settings::Settings,
     state::AppState,
+    sync_tokens::SyncTokens,
 };
 
 pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
@@ -46,6 +47,7 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
         runner: runner.clone(),
         maps,
         scheduler_enabled: s.sync_enabled,
+        sync_tokens: SyncTokens::new(s.routing_sync_tokens_dir.as_ref().map(PathBuf::from)),
     });
 
     let cancel = CancellationToken::new();
@@ -62,7 +64,7 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
 
     let listener =
         tokio::net::TcpListener::bind(&s.listen_addr).await.with_context(|| format!("bind {}", s.listen_addr))?;
-    tracing::info!(addr = %s.listen_addr, "tenant resolver listening");
+    tracing::info!(addr = %s.listen_addr, "router listening");
 
     let shutdown = cancel.clone();
     axum::serve(listener, http::router(state))

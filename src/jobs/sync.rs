@@ -270,7 +270,7 @@ impl Syncer {
                 "neither ROUTING_SYNC_TOKENS_DIR nor ROUTING_SYNC_TOKEN is set: the backends will answer 401 to every sync request"
             ),
             (None, Some(_)) => tracing::warn!(
-                "only the shared ROUTING_SYNC_TOKEN is set: give each backend its own token (ROUTING_SYNC_TOKENS_DIR, `tenant-resolver sync-token create <prefix_key>`)"
+                "only the shared ROUTING_SYNC_TOKEN is set: give each backend its own token (ROUTING_SYNC_TOKENS_DIR, `router sync-token create <prefix_key>`)"
             ),
             (Some(dir), _) => tracing::info!(dir = %dir, "per-backend sync tokens"),
         }
@@ -323,7 +323,7 @@ impl Syncer {
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             let hint = match (&self.tokens_dir, &token) {
                 (_, None) => format!(
-                    "no token for this backend: create one with `tenant-resolver sync-token create {}`",
+                    "no token for this backend: create one with `router sync-token create {}`",
                     backend.prefix_key
                 ),
                 (Some(dir), Some(_)) => format!(
