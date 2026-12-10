@@ -1,0 +1,37 @@
+# Production: Router + Nginx (HTTPS). PostgreSQL runs on its own server (DATABASE_URL in .env).
+#   docker compose -f docker-compose.production.yml up -d --build
+# Backends are managed on /admin/ (URL per backend); nginx reloads itself when the generated map changes.
+
+services:
+  router:
+    build: .
+    env_file: .env
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8000
+      NGINX_MAP_FILE: /nginx-tenants/backends.map
+      NGINX_ADMIN_DIR: /nginx-admin
+      ROUTING_SYNC_TOKENS_DIR: /run/secrets/sync-tokens
+    volumes:
+      - ./deploy/nginx/production/tenants:/nginx-tenants:ro
+      - nginx_admin:/nginx-admin
+      - ./secrets/sync-tokens:/run/secrets/sync-tokens      # one sync token per backend (written by the admin page; owner 65532)
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    command: ["sh", "/etc/nginx/watch-maps.sh"]
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./deploy/nginx/production/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/production/tenants:/etc/nginx/tenants:ro
+      - ./deploy/nginx/watch-maps.sh:/etc/nginx/watch-maps.sh:ro
+      - ./ssl_certifactes:/etc/nginx/ssl:ro
+      - nginx_admin:/etc/nginx/tenants-admin
+    depends_on:
+      - router
+    restart: unless-stopped
+
+volumes:
+  nginx_admin:

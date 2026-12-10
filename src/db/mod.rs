@@ -1,36 +1,34 @@
-//! PostgreSQL access, one submodule per area: [`backends`] (registry), [`claims`] (synced user/agent claims,
-//! stream cursors, routing lookups) and [`jobs`] (schedules and run history). The schema is `schema.sql`.
+//! PostgreSQL access.
+//!
+//! * Routing tables: `backend`, `user_route`, `agent_route`, `sync_cursor`.
+//! * Jobs: `periodic_task` (schedules) and `task_run` (run history).
+//!
+//! [`migrate`] runs `schema.sql`, which also renames the tables of older databases
+//! (`tenant_*`, `rust_*`) to these names.
+//!
+//! Submodules by feature: [`routing`] (lookups for the public API), [`backends`] (backend CRUD),
+//! [`mappings`] (sync snapshots and mapping views), [`jobs`] (schedules and run history).
 
 pub mod backends;
-pub mod claims;
 pub mod jobs;
+pub mod mappings;
+pub mod routing;
 
-use std::{str::FromStr, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sqlx::{
-    postgres::{PgConnectOptions, PgPoolOptions},
-    PgPool,
-};
+use sqlx::{postgres::PgPoolOptions, PgPool};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// Connects with retries (the database may start after the service). Every session gets a statement timeout,
-/// so a stuck query can never hold a connection forever.
 pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool> {
-    let options = PgConnectOptions::from_str(url)
-        .context("parse DATABASE_URL")?
-        .application_name("labmango-router")
-        .options([("statement_timeout", "30s"), ("idle_in_transaction_session_timeout", "60s")]);
     let mut last = None;
     for attempt in 1..=30 {
         match PgPoolOptions::new()
             .max_connections(max_connections)
             .min_connections(1)
             .acquire_timeout(Duration::from_secs(5))
-            .idle_timeout(Duration::from_secs(600))
-            .max_lifetime(Duration::from_secs(1800))
-            .connect_with(options.clone())
+            .connect(url)
             .await
         {
             Ok(p) => return Ok(p),
@@ -41,7 +39,7 @@ pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool> {
             }
         }
     }
-    Err(last.expect("at least one attempt")).context("connect to DATABASE_URL")
+    Err(last.unwrap()).context("connect to DATABASE_URL")
 }
 
 pub async fn migrate(pool: &PgPool) -> Result<()> {
@@ -50,25 +48,23 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
 }
 
 /// Which resolver table a routing stream is applied to.
-/// The two claim streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// `user_route (user_id = routing key; display_name unused)`
     Users,
+    /// `agent_route (agent_id = agent UUID, sku unused)`
     Agents,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::Users, Kind::Agents];
-
-    /// Claim table of the stream.
-    pub(crate) fn table(self) -> &'static str {
+    pub(crate) fn sql(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Kind::Users => "user_claim",
-            Kind::Agents => "agent_claim",
+            Kind::Users => ("user_route", "user_id", "display_name"),
+            Kind::Agents => ("agent_route", "agent_id", "sku"),
         }
     }
 
-    /// Stream name in the backends' sync API (`/internal/{snapshot,changes,digest}/{entity}`).
+    /// Stream name in the core routing sync API (`/internal/{snapshot,changes}/{entity}`).
     pub fn entity(self) -> &'static str {
         match self {
             Kind::Users => "users",
@@ -82,15 +78,17 @@ pub(crate) fn ts(col: &str) -> String {
     format!("to_char({col} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')")
 }
 
-/// Scratch database for tests: only when TEST_DATABASE_URL is set (all Router data in it is deleted).
+/// Scratch database for tests: only when TEST_DATABASE_URL is set (all tenant data in it is deleted).
 #[cfg(test)]
 pub(crate) async fn test_pool() -> Option<PgPool> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
     let pool = PgPool::connect(&url).await.expect("connect TEST_DATABASE_URL");
     migrate(&pool).await.unwrap();
-    sqlx::raw_sql("TRUNCATE backend, user_claim, agent_claim, sync_cursor, job_run RESTART IDENTITY CASCADE")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "TRUNCATE sync_cursor, user_route, agent_route, backend, task_run RESTART IDENTITY CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     Some(pool)
 }

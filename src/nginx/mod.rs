@@ -1,101 +1,224 @@
-//! The nginx backend map.
+//! Nginx backend map, generated from the database.
 //!
-//! nginx maps `$prefix_key` (the `<prefix_key>` of `/t/<prefix_key>/...`) to a backend URL from `backends.map`,
-//! which the Router writes from the database (active backends with an `upstream_url`) into the directory shared
-//! with the nginx container (`NGINX_MAP_DIR`). The container's `deploy/nginx/entrypoint.sh` notices the change,
-//! runs `nginx -t`, reloads, and writes the outcome to `nginx-status.json`. A reload of an unchanged map is
-//! requested by creating `reload.request`.
+//! Two files feed nginx `map $tenant_id $tenant_backend_raw { ... }`:
+//!
+//! * **static map** (`NGINX_MAP_FILE`, e.g. `deploy/nginx/production/tenants/backends.map`): optional
+//!   hand-written entries, normally empty when every backend is managed from the admin page. Read-only here. Lines are `key host:port;` (nginx adds the default scheme) or
+//!   `key https://host:port;`.
+//! * **generated map** (`$NGINX_ADMIN_DIR/backends.admin.map`): one line per *active* backend that has an
+//!   `upstream_url`, rewritten from the database after every admin change, periodically, and on "Force".
+//!   A key that is also in the static map is skipped (the static line wins) and reported.
+//!
+//! The nginx container runs `nginx/watch-maps.sh`: it reloads nginx when a map file changes or when
+//! `reload.request` appears, and writes the outcome to `nginx-status.json` in the same directory.
 
-use std::{fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub const MAP_FILE: &str = "backends.map";
-const STATUS_FILE: &str = "nginx-status.json";
-const RELOAD_REQUEST: &str = "reload.request";
-
-/// One `prefix_key -> upstream` line of the map.
+/// One `<prefix_key>  <value>;` line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MapEntry {
+pub struct Entry {
     pub prefix_key: String,
-    pub upstream_url: String,
+    pub target: String,
 }
 
-/// `key value;` lines of the map; comments and blank lines are ignored.
-pub fn parse_map(text: &str) -> Vec<MapEntry> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.split('#').next().unwrap_or("").trim().strip_suffix(';')?;
-            let mut parts = line.split_whitespace();
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(k), Some(v), None) => Some(MapEntry { prefix_key: k.into(), upstream_url: v.into() }),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-/// Content of the map for `rows` (`prefix_key`, `upstream_url`), sorted by key.
-pub fn render_map(rows: &[(String, String)]) -> String {
-    let mut rows = rows.to_vec();
-    rows.sort();
-    rows.dedup_by(|a, b| a.0 == b.0);
-    let mut content = String::from("# Written by the Router from the backend registry. Do not edit.\n");
-    for (key, url) in rows {
-        content.push_str(&format!("{key} {url};\n"));
+/// Parses map lines; ignores comments, blank lines and nginx keywords. Malformed lines are returned
+/// separately so they can be shown.
+pub fn parse(text: &str) -> (Vec<Entry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut bad = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(body) = line.strip_suffix(';') else {
+            bad.push(raw.trim().to_string());
+            continue;
+        };
+        let mut parts = body.split_whitespace();
+        let (Some(key), Some(target), None) = (parts.next(), parts.next(), parts.next()) else {
+            bad.push(raw.trim().to_string());
+            continue;
+        };
+        if matches!(key, "default" | "include" | "hostnames" | "volatile") {
+            continue;
+        }
+        entries.push(Entry { prefix_key: key.to_string(), target: target.to_string() });
     }
-    content
+    (entries, bad)
+}
+
+/// Normalises a backend URL to `scheme://host[:port]` (lowercase scheme and host, no path/query/user).
+/// Only characters that are safe inside an nginx config are accepted.
+pub fn normalize_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let err = || "URL must look like http(s)://host[:port], e.g. https://hc-c-008c0.hc.apac.bosch.com:8443".to_string();
+    let url = reqwest::Url::parse(raw).map_err(|_| err())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(err());
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err("URL must not contain user/password, ?query or #fragment".into());
+    }
+    if !(url.path().is_empty() || url.path() == "/") {
+        return Err("URL must be scheme + host + port only, without a path".into());
+    }
+    let host = url.host_str().ok_or_else(err)?.to_ascii_lowercase();
+    if host.starts_with('-') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return Err("Host may only contain letters, digits, '.', '-', '_' (DNS name or IPv4)".into());
+    }
+    Ok(match url.port() {
+        Some(p) => format!("{}://{}:{}", url.scheme(), host, p),
+        None => format!("{}://{}", url.scheme(), host),
+    })
+}
+
+const ADMIN_HEADER: &str = "\
+# GENERATED by Router from the database (backend URL on the admin page). Do not edit:
+# this file is rewritten after every change, every minute, and on \"Force reload nginx\".
+";
+
+pub fn render_admin(entries: &BTreeMap<String, String>) -> String {
+    let mut out = String::from(ADMIN_HEADER);
+    for (k, t) in entries {
+        out.push_str(&format!("{k:<16} {t};\n"));
+    }
+    out
 }
 
 pub struct NginxMaps {
-    dir: PathBuf,
-    /// Serialises writers of the map inside this process.
-    pub lock: tokio::sync::Mutex<()>,
+    git_path: PathBuf,
+    admin_path: PathBuf,
+    status_path: PathBuf,
+    request_path: PathBuf,
+    /// Serialises regeneration (admin request, schedule and Force can overlap).
+    pub(crate) lock: tokio::sync::Mutex<()>,
 }
 
 impl NginxMaps {
-    pub fn new(dir: &str) -> NginxMaps {
-        NginxMaps { dir: PathBuf::from(dir), lock: tokio::sync::Mutex::new(()) }
-    }
-
-    pub fn map_file(&self) -> PathBuf {
-        self.dir.join(MAP_FILE)
-    }
-
-    /// Entries of the map as it is on disk.
-    pub fn entries(&self) -> Vec<MapEntry> {
-        fs::read_to_string(self.map_file()).map(|t| parse_map(&t)).unwrap_or_default()
-    }
-
-    /// Rewrites the map (atomically, and only when the content changes). Result: `{"entries", "changed"}`.
-    pub fn write(&self, rows: &[(String, String)]) -> Result<Value, String> {
-        let content = render_map(rows);
-        let path = self.map_file();
-        let changed = fs::read_to_string(&path).map(|old| old != content).unwrap_or(true);
-        if changed {
-            fs::create_dir_all(&self.dir).map_err(|e| format!("create {}: {e}", self.dir.display()))?;
-            let tmp = self.dir.join(format!(".{MAP_FILE}.tmp"));
-            fs::write(&tmp, &content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            fs::rename(&tmp, &path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    pub fn new(git_path: impl Into<PathBuf>, admin_dir: impl AsRef<Path>) -> NginxMaps {
+        let dir = admin_dir.as_ref();
+        NginxMaps {
+            git_path: git_path.into(),
+            admin_path: dir.join("backends.admin.map"),
+            status_path: dir.join("nginx-status.json"),
+            request_path: dir.join("reload.request"),
+            lock: tokio::sync::Mutex::new(()),
         }
-        Ok(json!({ "entries": parse_map(&content).len(), "changed": changed }))
     }
 
-    /// Asks the nginx watcher to test and reload even when the map did not change.
+    pub fn git_entries(&self) -> (Vec<Entry>, Vec<String>, bool) {
+        match std::fs::read_to_string(&self.git_path) {
+            Ok(t) => {
+                let (e, bad) = parse(&t);
+                (e, bad, true)
+            }
+            Err(_) => (Vec::new(), Vec::new(), false),
+        }
+    }
+
+    pub fn git_has_key(&self, key: &str) -> bool {
+        self.git_entries().0.iter().any(|e| e.prefix_key == key)
+    }
+
+    /// Writes the generated map from `(prefix_key, upstream_url)` rows. Returns a JSON summary.
+    /// The file is only rewritten when its content changes, so nginx is not reloaded for nothing.
+    pub fn write_generated(&self, rows: &[(String, String)]) -> Result<Value, String> {
+        let (git, _, _) = self.git_entries();
+        let mut entries = BTreeMap::new();
+        let mut skipped = Vec::new();
+        for (key, url) in rows {
+            if git.iter().any(|g| &g.prefix_key == key) {
+                skipped.push(json!({"prefix_key": key, "reason": "already listed in the static backends.map"}));
+                continue;
+            }
+            match normalize_url(url) {
+                Ok(u) => {
+                    entries.insert(key.clone(), u);
+                }
+                Err(e) => skipped.push(json!({"prefix_key": key, "reason": e})),
+            }
+        }
+        let text = render_admin(&entries);
+        let current = std::fs::read_to_string(&self.admin_path).ok();
+        let changed = current.as_deref() != Some(text.as_str());
+        if changed {
+            if let Some(dir) = self.admin_path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            }
+            write_atomic(&self.admin_path, &text).map_err(|e| format!("write {}: {e}", self.admin_path.display()))?;
+        }
+        Ok(json!({
+            "entries": entries.len(),
+            "changed": changed,
+            "skipped": skipped,
+            "file": self.admin_path.display().to_string(),
+        }))
+    }
+
+    /// Asks the nginx watcher to test and reload even if no map changed.
     pub fn request_reload(&self) -> Result<(), String> {
-        let path = self.dir.join(RELOAD_REQUEST);
-        fs::write(&path, b"").map_err(|e| format!("write {}: {e}", path.display()))
+        let stamp =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        write_atomic(&self.request_path, &format!("{stamp}\n"))
+            .map_err(|e| format!("write {}: {e}", self.request_path.display()))
     }
 
     pub fn reload_pending(&self) -> bool {
-        self.dir.join(RELOAD_REQUEST).exists()
+        self.request_path.exists()
     }
 
-    /// Last outcome written by the watcher, `None` until nginx reports.
-    pub fn nginx_status(&self) -> Option<Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join(STATUS_FILE)).ok()?).ok()
+    /// Last result written by the watcher (`nginx/watch-maps.sh`), if any.
+    pub fn status(&self) -> Option<Value> {
+        let text = std::fs::read_to_string(&self.status_path).ok()?;
+        serde_json::from_str(&text).ok()
     }
+
+    /// Everything the admin page shows about nginx routing.
+    pub fn view(&self) -> Value {
+        let (git, git_bad, git_found) = self.git_entries();
+        let (generated, gen_bad) = parse(&std::fs::read_to_string(&self.admin_path).unwrap_or_default());
+        let mut problems: Vec<String> = Vec::new();
+        if !git_found {
+            problems.push(format!("Cannot read backends.map: {}", self.git_path.display()));
+        }
+        problems.extend(git_bad.into_iter().map(|l| format!("backends.map: invalid line: {l}")));
+        problems.extend(gen_bad.into_iter().map(|l| format!("generated map: invalid line: {l}")));
+        let mut entries: Vec<Value> =
+            git.iter().map(|e| json!({"prefix_key": e.prefix_key, "target": e.target, "source": "git"})).collect();
+        entries.extend(
+            generated.iter().map(|e| json!({"prefix_key": e.prefix_key, "target": e.target, "source": "database"})),
+        );
+        json!({
+            "git_file": self.git_path.display().to_string(),
+            "generated_file": self.admin_path.display().to_string(),
+            "entries": entries,
+            "problems": problems,
+            "reload_pending": self.reload_pending(),
+            "nginx_status": self.status(),
+        })
+    }
+}
+
+/// Write to a temp file in the same directory, fsync, then rename: nginx never sees a half-written file.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
@@ -103,25 +226,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_and_parse() {
-        let rows = vec![("b".to_string(), "https://h2".to_string()), ("a".to_string(), "http://h1:1".to_string())];
-        let content = render_map(&rows);
-        assert!(content.find("a http://h1:1;").unwrap() < content.find("b https://h2;").unwrap());
-        assert_eq!(parse_map(&content).len(), 2);
-        assert_eq!(parse_map("# c\nx y; # note\nbad\n").len(), 1);
+    fn parse_map_lines() {
+        let text = "# comment\n\n4dy10no4ja      192.168.65.254:8002;\nj5eja55urq https://h.example:8443; # note\n# x y;\nbroken line\ndefault \"\";\n";
+        let (e, bad) = parse(text);
+        assert_eq!(
+            e,
+            vec![
+                Entry { prefix_key: "4dy10no4ja".into(), target: "192.168.65.254:8002".into() },
+                Entry { prefix_key: "j5eja55urq".into(), target: "https://h.example:8443".into() },
+            ]
+        );
+        assert_eq!(bad, vec!["broken line".to_string()]);
     }
 
     #[test]
-    fn write_only_when_changed() {
-        let dir = std::env::temp_dir().join(format!("router-maps-{}", uuid::Uuid::new_v4()));
-        let maps = NginxMaps::new(dir.to_str().unwrap());
-        let rows = vec![("k".to_string(), "http://h:1".to_string())];
-        assert_eq!(maps.write(&rows).unwrap()["changed"], true);
-        assert_eq!(maps.write(&rows).unwrap()["changed"], false);
-        assert_eq!(maps.entries(), vec![MapEntry { prefix_key: "k".into(), upstream_url: "http://h:1".into() }]);
-        assert!(!maps.reload_pending());
+    fn url_rules() {
+        assert_eq!(
+            normalize_url(" HTTPS://HC-C-008C0.hc.apac.bosch.com:8443/ ").unwrap(),
+            "https://hc-c-008c0.hc.apac.bosch.com:8443"
+        );
+        assert_eq!(normalize_url("http://10.0.0.5:8001").unwrap(), "http://10.0.0.5:8001");
+        assert_eq!(normalize_url("https://backend.internal").unwrap(), "https://backend.internal");
+        // Default ports are dropped by the URL parser: http://x:80 == http://x
+        assert_eq!(normalize_url("http://x.internal:80").unwrap(), "http://x.internal");
+        for bad in [
+            "10.0.0.5:8001",
+            "ftp://x:21",
+            "https://x:8443/path",
+            "https://u:p@x:1",
+            "https://x:1?q=1",
+            "https://[::1]:80",
+            "https://x;y:80",
+            "not a url",
+        ] {
+            assert!(normalize_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn generated_file_skips_git_keys_and_only_writes_on_change() {
+        let dir = std::env::temp_dir().join(format!("nginxmap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = dir.join("backends.map");
+        std::fs::write(&git, "gitkey  10.0.0.1:80;\n").unwrap();
+        let maps = NginxMaps::new(&git, dir.join("admin"));
+        let rows = vec![
+            ("newkey".to_string(), "https://b.internal:8443".to_string()),
+            ("gitkey".to_string(), "https://c.internal".to_string()),
+        ];
+        let r = maps.write_generated(&rows).unwrap();
+        assert_eq!(r["entries"], 1);
+        assert_eq!(r["changed"], true);
+        assert_eq!(r["skipped"][0]["prefix_key"], "gitkey");
+        assert_eq!(maps.write_generated(&rows).unwrap()["changed"], false);
+        let text = std::fs::read_to_string(dir.join("admin/backends.admin.map")).unwrap();
+        assert!(text.contains("newkey           https://b.internal:8443;"));
+        let v = maps.view();
+        assert_eq!(v["entries"].as_array().unwrap().len(), 2);
         maps.request_reload().unwrap();
         assert!(maps.reload_pending());
-        let _ = fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

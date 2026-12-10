@@ -1,20 +1,18 @@
-//! LabMango Router: routes users and agents to their department backend.
+//! Router: routes users and agents to their department backend.
 //!
 //! Source layout (one folder per feature):
 //!
 //! | Module | Feature |
 //! |---|---|
-//! | [`routing`] | public API `POST /routing/resolve/{user,agent}` (+ Microsoft ID-token check) |
+//! | [`routing`] | public API `by-id-token` / `by-agent-id` (+ Azure AD token check) |
 //! | [`admin`]   | admin page `/admin/` and admin API `/admin/api/*` |
-//! | [`jobs`]    | background jobs: routing sync with the backends, nginx map, scheduler, leader election |
-//! | [`nginx`]   | nginx backend map |
-//! | [`metrics`] | Prometheus metrics (`GET /metrics`) |
+//! | [`jobs`]    | background jobs: backend sync, nginx map, scheduler (replaces Celery) |
+//! | [`nginx`]   | nginx backend map files |
 //! | [`openapi`] | OpenAPI document built from `api-contracts` (`openapi` command, `GET /openapi.json`) |
 //! | [`db`]      | PostgreSQL schema and queries |
-//! | [`http`]    | server assembly, middleware, response envelope, request parsing |
-//! | [`app`], [`cli`], [`settings`], [`state`], [`outbound`] | start-up, commands, configuration, shared state, Microsoft HTTP client |
-
-#![allow(clippy::result_large_err)] // API errors carry their status, code, message and details
+//! | [`sync_tokens`] | per-backend sync token files (`sync-token` command, admin page) |
+//! | [`http`]    | server assembly and DRF-compatible request/error helpers |
+//! | [`app`], [`cli`], [`settings`], [`state`] | start-up, commands, configuration, shared state |
 
 mod admin;
 mod app;
@@ -22,13 +20,12 @@ mod cli;
 mod db;
 mod http;
 mod jobs;
-mod metrics;
 mod nginx;
 mod openapi;
-mod outbound;
 mod routing;
 mod settings;
 mod state;
+mod sync_tokens;
 
 use std::time::Duration;
 
@@ -38,11 +35,7 @@ use clap::{Parser, Subcommand};
 use crate::{jobs::sync::Task, settings::Settings};
 
 #[derive(Parser)]
-#[command(
-    name = "labmango-router",
-    version,
-    about = "LabMango Router: routes users and agents to their department backend"
-)]
+#[command(name = "router", version, about = "Router service")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -54,17 +47,21 @@ enum Cmd {
     Serve,
     /// Create or upgrade the tables (also done by `serve` unless AUTO_MIGRATE=false).
     Migrate,
-    /// Full resync (snapshot + replay) of one stream from every active backend, printed as JSON.
-    Resync {
-        #[arg(value_enum)]
-        stream: Stream,
-    },
+    /// Full resync of the `users` stream from every active backend, printed as JSON.
+    SyncUsers,
+    /// Full resync of the `agents` stream from every active backend, printed as JSON.
+    SyncAgents,
     /// Manage backends from the command line.
     Backend {
         #[command(subcommand)]
         cmd: cli::BackendCmd,
     },
-    /// Print the OpenAPI 3.1 document (JSON) to stdout; needs no database.
+    /// Generate the routing-sync token of a backend, or print the hash of one; needs no database.
+    SyncToken {
+        #[command(subcommand)]
+        cmd: cli::SyncTokenCmd,
+    },
+    /// Print the OpenAPI 3.1 document (JSON) to stdout; needs no database. Import it into Apidog.
     Openapi,
     /// Container health probe: exit 0 when the URL answers 2xx.
     Healthcheck {
@@ -73,17 +70,11 @@ enum Cmd {
     },
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum Stream {
-    Users,
-    Agents,
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // Read env/.env before any runtime thread exists.
     let settings = match &cli.cmd {
-        Some(Cmd::Healthcheck { .. }) | Some(Cmd::Openapi) => None,
+        Some(Cmd::Healthcheck { .. }) | Some(Cmd::Openapi) | Some(Cmd::SyncToken { .. }) => None,
         _ => Some(Settings::from_env()?),
     };
     init_tracing();
@@ -104,11 +95,14 @@ async fn run(cmd: Cmd, settings: Option<Settings>) -> Result<()> {
             .unwrap_or(false);
         std::process::exit(if ok { 0 } else { 1 });
     }
+    if let Cmd::SyncToken { cmd } = cmd {
+        return cli::sync_token(cmd);
+    }
     if matches!(cmd, Cmd::Openapi) {
         println!("{}", serde_json::to_string_pretty(&openapi::document()?)?);
         return Ok(());
     }
-    let s = settings.expect("settings are loaded for every command except healthcheck and openapi");
+    let s = settings.expect("settings are loaded for every command except healthcheck, openapi and sync-token");
     let pool = db::connect(&s.database_url, s.db_max_connections).await?;
 
     match cmd {
@@ -118,10 +112,10 @@ async fn run(cmd: Cmd, settings: Option<Settings>) -> Result<()> {
             println!("tables are up to date");
             Ok(())
         }
-        Cmd::Resync { stream: Stream::Users } => cli::sync_once(pool, &s, Task::Users).await,
-        Cmd::Resync { stream: Stream::Agents } => cli::sync_once(pool, &s, Task::Agents).await,
+        Cmd::SyncUsers => cli::sync_once(pool, &s, Task::Users).await,
+        Cmd::SyncAgents => cli::sync_once(pool, &s, Task::Agents).await,
         Cmd::Backend { cmd } => cli::backend(&pool, cmd).await,
-        Cmd::Healthcheck { .. } | Cmd::Openapi => unreachable!(),
+        Cmd::Healthcheck { .. } | Cmd::Openapi | Cmd::SyncToken { .. } => unreachable!(),
     }
 }
 

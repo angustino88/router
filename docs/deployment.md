@@ -1,293 +1,503 @@
-# LabMango Router: deployment and operations
+# Router (Rust) - Reading and deploying with Docker
 
-## 1. How the parts work together
+The Rust version replaces the **whole** old Django service: routing API, admin page, Celery worker, Celery beat and Redis.
+The system is down to 2 containers (Rust + Nginx), plus an external PostgreSQL.
+Add a backend on the admin page (with its URL) and nginx picks it up within seconds: no file edit, manual reload or CI/CD.
 
-LabMango has a **frontend**, one **backend** per department, and, when there is more than one backend, the
-**Router**. The frontend chooses with `VITE_API_MODE`:
+---
 
-| Mode | Frontend settings | Requests |
-|---|---|---|
-| `direct` (default) | `VITE_API_URL=https://backend` | frontend → backend; no Router |
-| `router` | `ROUTER_UPSTREAM=https://router` (frontend nginx) | frontend nginx `/routing/`, `/t/<prefix_key>/` → Router nginx → backend |
+## 1. Architecture
 
 ```mermaid
-sequenceDiagram
-    participant FE as Frontend
-    participant MS as Microsoft Entra
-    participant NG as Router nginx
-    participant RT as Router service
-    participant BE as Backend (dept A)
-    FE->>MS: sign-in (MSAL)
-    MS-->>FE: ID token
-    FE->>NG: POST /routing/resolve/user {id_token}
-    NG->>RT: POST /routing/resolve/user
-    RT-->>FE: {"data": {"backend_id": "dept_a", "name": "Dept A", "prefix": "/t/abc123"}}
-    FE->>NG: /t/abc123/api/..., wss /t/abc123/ws/...
-    NG->>BE: /api/..., /ws/... (prefix removed)
-    loop always (leader replica)
-        RT->>NG: GET :8080/t/abc123/internal/changes/users?wait=30
-        NG->>BE: GET /internal/changes/users
-    end
+flowchart LR
+    U["User / Agent / Admin"] --> NG["Nginx"]
+    NG -->|"Find the backend of a user/agent"| TR["Router (Rust)"]
+    NG -->|"Admin page"| TR
+    NG -->|"Business API calls"| BE["Tenant backends"]
+    TR -->|"Read / write"| DB[("PostgreSQL")]
+    TR -.->|"Check token"| MS["Microsoft"]
+    TR -->|"User/agent sync (through Nginx)"| BE
+    TR -->|"Generate map file from backend URLs"| MAP[("Nginx map")]
+    MAP -->|"Auto reload on change"| NG
 ```
 
-1. The user signs in with Microsoft; the frontend sends the ID token to the Router.
-2. The Router validates it (signature, audience = the frontend's client ID, expiry), builds the routing key
-   `entra:<tid>:<oid>` and looks it up in the claims synced from the backends.
-3. The frontend keeps the prefix (localStorage `labmango.routedBackend`) and sends every request, including
-   sign-in, token refresh and WebSockets, to `/t/<prefix_key>/...` on its own origin; the frontend's nginx forwards
-   `/routing/` and `/t/` to the Router's nginx (`ROUTER_UPSTREAM`), which removes the prefix and
-   proxies to the backend; cookies set by the backend are scoped to `/t/<prefix_key>/`.
-4. The backend authenticates and authorizes every request itself: routing is not authorization.
-
-A user is routable once their backend publishes them, i.e. their account has an Entra binding on that backend
-(bind with `python manage.py bind_entra_identity` on the backend, or one sign-in there directly). Until then
-`resolve/user` answers `404 not_routed`.
-
-Agents enroll and talk to their backend through the same prefix (`https://router/t/<prefix_key>`); the frontend's
-agent setup dialog uses it by default.
-
-### 1.1 Settings of each part (router mode)
-
-| Part | Setting | Value |
+| Component | Replaces | What it does |
 |---|---|---|
-| Frontend | `VITE_API_MODE` / `ROUTER_UPSTREAM` | `router` / URL of the Router nginx (the frontend's nginx proxies to it) |
-| Router | `AAD_TENANT_ID`, `AAD_AUDIENCE` | the frontend's `VITE_TENANT_ID` and `VITE_CLIENT_ID` |
-| Router | `CORS_ALLOWED_ORIGINS` | only when the browser calls the Router from another origin (normally the frontend's nginx proxies it, same origin) |
-| Router | sync credential | section 3.1 |
-| Router admin page | one backend per department | name, URL (`https://backend-a:8443`), backend_id (= its `BACKEND_ID`) |
-| Each backend | `BACKEND_ID` | its logical id, e.g. `dept_a` |
-| Each backend | `ROUTING_SYNC_STATIC_TOKEN_HASHES` (static) or `ROUTING_SYNC_AUDIENCE` (Entra) | section 3.1 |
-| Each backend | `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_CORS_ALLOWED_ORIGINS` | the frontend origin |
-| Each backend | `ALLOWED_HOSTS` | the host of its URL as registered on the Router |
+| Routing API | `tenant/api.py` | `/routing/resolve/user`, `/routing/resolve/agent`: returns the backends a user/agent may use |
+| `/admin/` page + admin API | Django admin | create / edit / delete backends, view mappings, edit sync schedules |
+| Scheduler | Celery beat | schedules stored in the database, edited on the admin page |
+| Task runner | Celery worker | runs user/agent sync in the background |
+| Run history | Celery result backend (Redis) | table `task_run`, shown in the "Run history" tab |
+| Nginx routing table | editing `backends.map` by hand | backend URL stored in the database, Rust generates the map file, nginx reloads by itself |
 
-The backend is never configured with anything about the Router (backend spec AUTH-11).
+---
 
-## 2. Running it
+## 2. Directory layout
 
-Requirements: Docker Engine and Docker Compose v2.
+```
+.
+├── README.md
+├── Cargo.toml, Cargo.lock, rustfmt.toml   ← Rust project
+├── Dockerfile, .dockerignore              ← Router image
+├── docker-compose.dev.yml                 ← local / dev (external PostgreSQL)
+├── docker-compose.production.yml          ← production (external PostgreSQL, HTTPS)
+├── .env.example                           ← configuration template, copy to .env
+├── secrets/sync-tokens/                   ← one sync token file per backend (not in git)
+├── docs/
+│   └── deployment.md                      ← this file
+├── deploy/                                ← everything needed to run, not code
+│   ├── certs/                             ← Bosch CA (calling Microsoft through the company network)
+│   └── nginx/
+│       ├── watch-maps.sh                  ← runs nginx + reloads it when the map file changes
+│       ├── local/        nginx.conf, tenants/_proxy.conf, tenants/backends.map (static file, kept empty)
+│       └── production/   nginx.conf, tenants/_proxy.conf, tenants/backends.map (static file, kept empty)
+└── src/                                   ← Rust code, one directory per feature
+    ├── main.rs        CLI commands, startup
+    ├── app.rs         wires everything and runs the server + scheduler
+    ├── cli.rs         maintenance commands (sync-users, backend list, sync-token ...)
+    ├── settings.rs    reads environment variables (.env)
+    ├── state.rs       state shared by the handlers
+    ├── routing/       the 2 main APIs /routing/resolve/user and /routing/resolve/agent
+    │   └── aad.rs     Microsoft id_token check (with key cache)
+    ├── admin/         /admin/ page and /admin/api/* API
+    │   ├── auth.rs        sign in (account from .env)
+    │   ├── backends.rs    create/edit/delete backends, view mappings
+    │   ├── nginx.rs       nginx status, Force reload
+    │   ├── jobs.rs        schedules, run history
+    │   ├── fields.rs      reads and validates submitted data
+    │   └── page.html      admin UI
+    ├── jobs/          background work (replaces Celery)
+    │   ├── mod.rs         scheduler + job runner + stored results
+    │   ├── stream.rs      continuous long-poll sync loops
+    │   └── sync.rs        user/agent sync from the backends (like tenant/tasks.py), per-backend tokens
+    ├── nginx/         generates the nginx map file from the database
+    ├── openapi/       OpenAPI 3.1 document generated from the api-contracts package
+    ├── db/            PostgreSQL
+    │   ├── schema.sql     creates/upgrades tables (runs on every start)
+    │   ├── routing.rs     queries for the main API
+    │   ├── backends.rs    table backend
+    │   ├── mappings.rs    user/agent mappings
+    │   └── jobs.rs        schedules and run history
+    └── http/          router assembly, Django REST Framework style errors
+```
 
-### Development
+Besides `src/`, the directory `api-contracts-rs/` holds the `api-contracts` package (Rust port of `drf-api-contracts`), declared in `Cargo.toml` with `path`.
+
+---
+
+## 3. Running locally
+
+Requirements: Docker Engine + Docker Compose v2, and a reachable PostgreSQL. The build machine needs Internet access to download Rust crates (first build only).
 
 ```bash
 cp .env.example .env
-make dev-up            # Router, nginx and PostgreSQL
-make dev-logs
+# Edit .env: at least ADMIN_PASSWORD and DATABASE_URL
+docker compose -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.dev.yml logs -f router nginx     # follow logs, Ctrl+C to quit
 ```
 
-http://localhost:8080/admin/ (admin account from `.env`). For a full local stack, run two backends on the host
-(e.g. ports 8001 and 8002, `BACKEND_ID=dept_a` / `dept_b`, `ALLOWED_HOSTS` containing `host.docker.internal`),
-register them as `http://host.docker.internal:8001` and `:8002`, and start the frontend with
-`VITE_API_MODE=router` and `DEV_PROXY_TARGET=http://localhost:8080` (`npm run dev`), or its Docker nginx with
-`ROUTER_UPSTREAM=http://host.docker.internal:8080` (the frontend's `docs/deployment.md`).
+The compose files do **not** start a PostgreSQL container. Point `DATABASE_URL` at an existing database;
+a database on the host machine is reachable from the container as `host.docker.internal`.
 
-### Production
+The first build takes a few minutes (Rust compilation). Later builds are faster thanks to the cache.
 
-1. Put the TLS certificate in `ssl_certificates/server.pem` and `server.key`, and set the public host name in
-   `deploy/nginx/prod.conf` (`router.example.com`).
-2. Create `.env` from `.env.example`: a strong `ADMIN_PASSWORD`, `DATABASE_URL`, `AAD_TENANT_ID`,
-   `AAD_AUDIENCE`, the sync credential.
-3. `make prod-up` (`docker compose -f docker-compose.prod.yml up -d --build`).
-4. On `/admin/`, add every backend with its URL and backend_id. The "Sync" tab shows their streams within
-   seconds, the "Nginx" tab **● OK**.
+Check:
 
-The Router creates its tables at start-up (`AUTO_MIGRATE=true`). Several replicas are safe
-(`docker compose -f docker-compose.prod.yml up -d --scale router=2`): only the leader syncs and runs the jobs;
-all replicas serve the API.
+| Open | Expected result |
+|---|---|
+| http://localhost:8080/healthz | `ok` (nginx) |
+| http://localhost:8080/admin/ | admin sign-in page |
 
-The production stack runs the Router with a read-only filesystem, no Linux capabilities, resource limits, log
-rotation and JSON logs; nginx starts once the Router is healthy.
+Sign in with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`.
 
-## 3. Configuration (`.env`)
+---
 
-After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the containers are recreated).
+## 4. The `.env` file
+
+All configuration lives in `.env`. **After editing, run `docker compose -f docker-compose.dev.yml up -d`**: Compose sees the change and recreates the container.
+(If nothing changes, run `docker compose -f docker-compose.dev.yml up -d --force-recreate router`.)
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | for admin | admin account; without both the admin answers `503 admin_disabled` |
-| `DATABASE_URL` | yes | `postgres://user:pass@host:5432/db` (dev: built by the compose file) |
-| `AAD_TENANT_ID` | yes | Entra tenant of the users (the signing keys URL is derived from it) |
-| `AAD_AUDIENCE` | yes | the frontend's client ID |
-| `AAD_JWKS_URL` | no | signing keys URL, instead of deriving it |
-| `HTTPS_PROXY` | no | outbound proxy for Microsoft endpoints only |
-| `CORS_ALLOWED_ORIGINS` | no | origins allowed to call the Router cross-origin (empty: same-origin use through the frontend's nginx) |
-| `ROUTING_SYNC_AUTH` | no | `static` (default) or `entra` |
-| `ROUTING_SYNC_TOKEN` / `_FILE` | static | one token for every backend |
-| `ROUTING_SYNC_TOKENS_DIR` | static | one token per backend: files `<dir>/<prefix_key>` or `<dir>/<backend_id>` |
-| `ROUTING_SYNC_ENTRA_TENANT_ID`, `ROUTING_SYNC_CLIENT_ID`, `ROUTING_SYNC_CLIENT_SECRET` / `_FILE` | entra | the Router's Entra app |
-| `ROUTING_SYNC_SCOPE_TEMPLATE` | no | default `api://labmango-{backend_id}/.default` |
-| `SYNC_LONGPOLL_WAIT` | no | long-poll wait, 0..30 s (default 30) |
-| `BACKEND_SYNC_CONNECT_TIMEOUT`, `BACKEND_SYNC_READ_TIMEOUT` | no | 5 s / 60 s; read ≥ wait + 10 s |
-| `SYNC_ENABLED` | no | `false`: no stream sync and no scheduled jobs ("Run now" still works) |
-| `SYNC_CHECK_INTERVAL` | no | first interval of the `check_*_stream` jobs (default 3600 s) |
-| `LEADER_ELECTION` | no | default `true` |
-| `NGINX_MAP_DIR`, `NGINX_INTERNAL_BASE_URL` | no | set by the compose files |
-| `DB_MAX_CONNECTIONS`, `AAD_JWKS_CACHE_TTL`, `RUST_LOG`, `LOG_FORMAT` | no | tuning |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | yes (for admin) | admin account. If either is missing, admin is disabled (API returns 503) |
+| `DATABASE_URL` | yes | `postgres://user:pass@host:5432/db` |
+| `AAD_AUDIENCE`, `AAD_JWKS_URL` | no | defaults match the Django version |
+| `HTTPS_PROXY` | no | outbound proxy if the company network requires one (only for Microsoft calls) |
+| `NGINX_INTERNAL_BASE_URL` | no | where sync calls the backends. Local `http://nginx`, production `http://nginx:8080` |
+| `NGINX_INTERNAL_HOST_HEADER` | no | Host header used by sync (default `localhost`) |
+| `BACKEND_SYNC_CONNECT_TIMEOUT`, `BACKEND_SYNC_READ_TIMEOUT` | no | timeouts when calling backends (5 s / 60 s) |
+| `ROUTING_SYNC_TOKENS_DIR` | **yes** (for sync) | directory with one token file per backend, named after its `prefix_key` (see section 5). Already set to `/run/secrets/sync-tokens` in the compose files |
+| `ROUTING_SYNC_TOKEN` | no | fallback token for backends that have no token file (shared, not recommended) |
+| `SYNC_LONGPOLL_WAIT` | no | long-poll duration of `/internal/changes` (default 30 s, max 30) |
+| `SYNC_ENABLED` | no | `false`: no long-poll and schedules do not run on their own ("Run now" still works) |
+| `USER_SYNC_INTERVAL`, `AGENT_SYNC_INTERVAL` | no | initial interval (seconds), **only used the first time**, when the database has no schedule |
+| `HOST_PORT` | no | public port of the local nginx (default 8080) |
+| `DB_MAX_CONNECTIONS`, `AAD_JWKS_CACHE_TTL`, `RUST_LOG`, `LOG_FORMAT` | no | tuning, see `.env.example` |
 
-### 3.1 Sync credential (backend spec section 10.3)
+---
 
-**Static token.** Generate one token per backend and put it in `secrets/sync-tokens/<prefix_key>` (mount the
-folder, set `ROUTING_SYNC_TOKENS_DIR`; see the compose files). The backend lists its SHA-256 in
-`ROUTING_SYNC_STATIC_TOKEN_HASHES`:
+## 5. Sync tokens: one key per backend
+
+Each core backend protects its `/internal/*` endpoints with a static Bearer token. The Router holds
+**a different token for every backend**, so a leaked token only opens one backend and can be rotated alone.
+
+| Side | Keeps | Where |
+|---|---|---|
+| Router | the token itself | file `secrets/sync-tokens/<prefix_key>` (mounted writable at `/run/secrets/sync-tokens`) |
+| Backend | only its SHA-256 (hex) | `ROUTING_SYNC_STATIC_TOKEN_HASHES` in the backend's own configuration |
+
+The Router reads the file on **every** sync request: creating or rotating a token needs no restart.
+
+### 5.1 Create a token for a backend
+
+**On the admin page (normal way).** Creating a backend on the "Backend" tab also creates its token:
+
+1. Fill in the form and click **Create**. The Router generates the token (32 random bytes, URL-safe base64)
+   and writes it to `secrets/sync-tokens/<prefix_key>`.
+2. The **"New sync token hashes"** panel shows the backend's name, `prefix_key` and SHA-256, with a **Copy** button
+   and a countdown. Each hash disappears **2 minutes** after it was created. Backends created within those 2 minutes are listed together.
+   The list is kept in the Router's memory only: reloading the page shows it again, restarting the Router clears it.
+3. Put the SHA-256 into the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` and restart that backend.
+4. Within one long-poll cycle the Router syncs the backend. Check the "Run history" tab or `docker compose -f docker-compose.dev.yml logs -f router`.
+
+The token itself is never shown. A backend without a token file (e.g. created with the CLI, or when the file could not be written)
+shows the chip **no sync token** and a **Create token** button, which does the same thing for that backend.
+
+The Router must be able to write the folder:
+- The compose files mount `./secrets/sync-tokens` **without** `:ro`.
+- **Linux:** the container runs as user 65532: `mkdir -p secrets/sync-tokens && sudo chown -R 65532:65532 secrets/sync-tokens` (once).
+  Otherwise the page says "Could not write the sync token file: ... Permission denied"; the backend is still created, fix the owner and click **Create token**.
+- Outside Docker, set `ROUTING_SYNC_TOKENS_DIR`; without it the page cannot create tokens and says so.
+
+**With the CLI** (no database needed), for example on a machine without the admin page:
 
 ```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" "<token>"
+mkdir -p secrets/sync-tokens
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
+    router sync-token create qlporzk7ct --dir /out      # prints the file path and the SHA-256
+router sync-token create qlporzk7ct                    # local build: $ROUTING_SYNC_TOKENS_DIR or ./secrets/sync-tokens
 ```
 
-Rotation: add the new hash on the backend, replace the file, remove the old hash.
+- **Windows Git Bash:** prefix the docker command with `MSYS_NO_PATHCONV=1`, otherwise Git Bash rewrites `/out` into a Windows path.
 
-**Entra application token.** Per backend, an API app `api://labmango-<backend_id>` with the application role
-`Routing.Sync.Read`, assigned to the Router's app. Set `ROUTING_SYNC_AUTH=entra` and the `ROUTING_SYNC_*`
-client variables, and the backend_id of every backend on the admin page. Tokens are cached until five minutes
-before they expire and renewed after a `401`.
-
-## 4. Admin page (`/admin/`)
-
-- **Backends:** create (name, URL, backend_id), edit, deactivate, delete (type the `prefix_key` to confirm; its
-  claims go with it). The `prefix_key` is generated and never changes. Users / Agents show the synced claims and
-  the stream version. A backend whose `/internal/info` reports another backend_id is refused by the sync.
-- **Nginx:** the map nginx uses, problems (active backend without URL, map out of date, nginx error) and
-  **Reload nginx**. The map is rewritten after every backend change, by the `write_nginx_map` job, and on
-  reload; `entrypoint.sh` in the nginx container tests (`nginx -t`) and reloads, keeping the running
-  configuration when the test fails.
-- **Sync:** leadership, stream cursors (epoch, version), and **conflicts**: keys claimed by more than one active
-  backend. They resolve to `409 ambiguous_route` until the assignment is fixed on the backends.
-- **Jobs:** enable/disable, interval, **Run now**.
-
-| Job | What it does |
-|---|---|
-| `check_users_stream`, `check_agents_stream` | safety net per active backend: epoch, version and digest (count and checksum); resync on drift |
-| `write_nginx_map` | rewrites the nginx map from the registry (default every 60 s) |
-
-The continuous sync is not a job: the leader runs two long-poll loops per active backend (`users`, `agents`).
-Without a cursor a loop downloads `/internal/snapshot/{entity}` and replays `/internal/changes` from the first
-page's watermark; then it long-polls `/internal/changes/{entity}?since=&epoch=&wait=30` and applies every page
-with its cursor in one transaction. `mode: "reset"` triggers a resync. A stream the backend does not advertise
-yet is checked again every minute.
-
-- **Run history:** the last 500 runs per job with trigger (`schedule`, `manual`, `admin`, `startup`), duration and
-  result.
-
-## 5. API
-
-The OpenAPI document is [`openapi/openapi.json`](../openapi/openapi.json) (import into Apidog: Import data →
-OpenAPI/Swagger). `make openapi` regenerates it; CI fails when it is out of date.
-
-Conventions: no version segment, no trailing slash; `{"data": ...}` / `{"error": {"code", "message", "details",
-"request_id"}}`; `X-Request-ID` on every response (a valid inbound one, 32 lowercase hex, is kept); request
-bodies are JSON objects and unknown fields are rejected; `201` and `202` carry `Location`; deletes answer `204`.
-
-### 5.1 Routing (public)
+Print the hash of an existing token again:
 
 ```bash
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
+    router sync-token hash qlporzk7ct --dir /out
+```
+
+### 5.2 Rotate a token
+
+```bash
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
+    router sync-token create qlporzk7ct --dir /out --force
+```
+
+Then replace the hash on the backend. Between the two steps that backend answers 401 and its sync waits;
+to avoid the gap, add the new hash on the backend first (if it accepts a comma-separated list), then rotate, then remove the old hash.
+
+### 5.3 Rules
+
+- `create` refuses to overwrite an existing token without `--force`, and rejects anything that is not a valid `prefix_key`.
+  The admin page never overwrites a token: rotation is only done with the CLI (5.2).
+- Deleting a backend on the admin page keeps its token file; delete `secrets/sync-tokens/<prefix_key>` by hand if you want.
+- Token files are written with mode `0400`. `secrets/` is in `.gitignore` and `.dockerignore`: never commit it.
+- A backend without a token file uses `ROUTING_SYNC_TOKEN` if it is set; otherwise sync is sent without a token and the backend answers 401.
+  The log then names the expected file: `<ROUTING_SYNC_TOKENS_DIR>/<prefix_key>`.
+
+---
+
+## 6. Admin page (`/admin/`)
+
+### "Backend" tab
+- **Add backend:** enter a name and the **backend URL** (`http://host:port` or `https://host:port`), then click Create.
+  The `prefix_key` is generated (10 characters a-z0-9), like in Django admin.
+  A few seconds later `https://<domain>/t/<prefix_key>/...` is forwarded to that URL.
+  Its sync token is created at the same time and its SHA-256 is shown for 2 minutes (section 5).
+- **Edit:** change name, URL, Active, `computer_sync_version`. The `prefix_key` cannot be changed. Clearing the URL stops nginx from routing that backend.
+- **Deactivating** a backend also stops nginx routing it, and sync skips it.
+- **Delete:** you must type the `prefix_key` again to confirm. **All user/agent mappings of that backend are deleted too** (like Django's CASCADE).
+- **Mappings:** read-only list of users/agents synced for the backend, with search and an active filter.
+- **URL (nginx)** column: if it shows nothing, nginx returns 404 for that backend. Setting the URL fixes it.
+
+### "Nginx" tab: how nginx is updated
+**The database is the single source of truth.** Router generates the nginx map file (`backends.admin.map`, in the Docker volume `nginx_admin`)
+from the **active** backends that have a URL. The file is regenerated at three moments:
+1. **Immediately** when a backend is created, edited or deleted.
+2. **Periodically** by the `render_nginx_map` job (default 60 seconds, editable in the "Schedules" tab). The job only writes when the content really changes.
+3. When you click **Force reload nginx**: the file is regenerated **and** nginx is told to reload, even if the file did not change.
+
+The nginx container runs `deploy/nginx/watch-maps.sh`. Every few seconds the script:
+- runs `nginx -t` when the map file changed or a Force was requested;
+- if the test passes, runs `nginx -s reload`. If it fails, **the running configuration is kept**, so routing never goes down;
+- writes the result to a status file. The "Nginx" tab shows it (● OK / ● ERROR, with the `nginx -t` output) and the whole routing table.
+
+> The file `deploy/nginx/<environment>/tenants/backends.map` is a **static, empty file**. Nginx still needs it to exist.
+> It is no longer used. If it still has a line for a backend, the admin page refuses to set a URL for that backend.
+
+### "Schedules" tab (replaces Celery beat)
+Each task has:
+- **Enabled** (on/off) and **Interval (seconds)**, minimum 5 seconds. Click **Save** to apply immediately, no restart needed.
+- **Run now:** runs the task in the background. If it is already running, the API answers 409.
+- **Last result:** number of backends succeeded, failed, unchanged.
+
+| Task | Replaces Celery task | What it does |
+|---|---|---|
+| `sync_all_backend_users` | `tenant.tasks.sync_all_backend_users` | checks the `users` stream of every active backend (epoch, version, count via `/internal/digest`); resyncs on drift |
+| `sync_all_backend_agents` | `tenant.tasks.sync_all_backend_agents` | same for the `agents` stream |
+| `render_nginx_map` | (new) | regenerates the nginx map file from the database, default 60 seconds |
+
+The main sync does **not** run on a schedule any more; it runs continuously by long-poll (`src/jobs/stream.rs`):
+every active backend has 2 loops (`users`, `agents`). The first time (no cursor yet) it downloads
+`/internal/snapshot/{entity}` and then replays `/internal/changes`; after that it keeps calling
+`/internal/changes/{entity}?since=<version>&epoch=<epoch>&wait=30`, applying the changes and the cursor
+in one transaction. On `mode: "reset"` it downloads everything again. Cursors are stored in the table `sync_cursor`.
+
+Stored data: keys only. A user is `entra:<tid>:<oid>` (column `user_id`), an agent is the agent's UUID (column `agent_id`).
+`/routing/resolve/user` builds the key from the `tid` and `oid` claims of the id_token.
+
+On the first start, the schedules of the 2 sync jobs are created in this order of priority:
+1. The old Celery beat schedule (tables `django_celery_beat_*`), when reusing the Django database and the schedule is an interval.
+2. `USER_SYNC_INTERVAL` / `AGENT_SYNC_INTERVAL` from `.env`.
+3. Defaults 300 s / 60 s.
+
+One difference from Celery: a task **never overlaps itself**. If the previous run is not finished, the next one waits for it.
+
+### "Run history" tab
+The last 500 runs of each task: who triggered it (`schedule` or `manual`), timing, and the full JSON result (like a Celery task return value).
+One failing backend does not fail the whole run: it is recorded with `"status": "failed"` and the error name.
+
+---
+
+## 7. API
+
+Call through nginx: `http://<host>:8080` (local) or `https://<domain>` (production).
+
+### 7.1 Routing API (no sign-in)
+
+```bash
+# By id_token (Microsoft)
 curl -X POST http://localhost:8080/routing/resolve/user \
      -H "Content-Type: application/json" -d '{"id_token": "eyJ0eXAiOi..."}'
+
+# By agent_id
 curl -X POST http://localhost:8080/routing/resolve/agent \
-     -H "Content-Type: application/json" -d '{"agent_id": "bbbbbbbb-1111-4000-8000-000000000001"}'
+     -H "Content-Type: application/json" -d '{"agent_id": "U2I2R93ZK0AzG2TYvUalP_RD_rIMtJZ0"}'
 ```
 
-| Status | `error.code` | When |
-|---|---|---|
-| 200 | | `{"data": {"backend_id", "name", "prefix"}}` |
-| 400 | `validation_failed` | missing, blank or unknown field; agent_id not a UUID |
-| 400 | `invalid_token` | the ID token is invalid or expired |
-| 404 | `not_routed` | no active backend claims the user or agent |
-| 409 | `ambiguous_route` | more than one active backend claims it |
-| 415 | `unsupported_media_type` | the body is not JSON |
+| Result | Body |
+|---|---|
+| 200 | `{"mappings": [{"backend_name": "Backend 1", "prefix": "/t/<prefix_key>"}]}` |
+| 400 missing field | `{"agent_id": ["This field is required."]}` |
+| 400 invalid/expired token | `{"detail": "Microsoft Token is invalid or expired"}` |
+| 404 | `{"detail": "No backend access found for this user."}` (or `... this agent.`) |
 
-### 5.2 Admin (HTTP Basic)
+The answer is always a list. The frontend decides: one entry → redirect straight away, several → let the user choose.
 
-| Method | Path | Body / query | Result |
+### 7.2 Admin API (username + password)
+
+Send the account in **one of two** ways:
+- Basic Auth header: `curl -u admin:password ...`
+- In the JSON body: `{"username": "admin", "password": "password", ...other fields}`
+
+For GET requests, use Basic Auth.
+
+| Method | Path | Body / parameters | Result |
 |---|---|---|---|
-| GET | `/admin/api/session` | | `{"data": {"username"}}` |
-| GET | `/admin/api/backends` | | backends |
-| POST | `/admin/api/backends` | `name`, `backend_id`, `upstream_url`, `is_active` | `201`, backend + `meta.nginx_map` |
-| GET | `/admin/api/backends/{id}` | | backend |
-| PATCH | `/admin/api/backends/{id}` | any of the create fields (`upstream_url: ""` stops routing) | backend + `meta.nginx_map` |
-| DELETE | `/admin/api/backends/{id}` | | `204` |
-| GET | `/admin/api/backends/{id}/users`, `/agents` | `search`, `limit` (1..5000) | claims + `meta.total` |
-| GET | `/admin/api/nginx` | | map, problems, last reload |
-| POST | `/admin/api/nginx/reload` | | `202` |
-| GET | `/admin/api/jobs`, `/admin/api/jobs/{name}` | | jobs with schedule and last run |
-| PATCH | `/admin/api/jobs/{name}` | `enabled`, `interval_secs` (5..31 536 000) | job |
-| POST | `/admin/api/jobs/{name}/run` | | `202` + `Location: /admin/api/runs/{id}`; `409 already_running` |
-| GET | `/admin/api/runs`, `/admin/api/runs/{id}` | `job`, `limit` (1..500) | runs |
-| GET | `/admin/api/sync` | | leadership, stream cursors |
-| GET | `/admin/api/sync/conflicts` | | conflicting keys per stream |
+| GET, POST | `/admin/api/session` | – | 200 if the account is correct (sign-in check) |
+| GET | `/admin/api/backends` | – | list of backends |
+| POST | `/admin/api/backends` | `name` (required), `upstream_url`, `is_active`, `computer_sync_version` | 201 + new backend + map generation result (`nginx_map`) |
+| GET | `/admin/api/backends/{id}` | – | one backend |
+| PATCH | `/admin/api/backends/{id}` | `name`, `upstream_url` (`""` = remove), `is_active`, `computer_sync_version` (all optional) | backend after the change |
+| DELETE | `/admin/api/backends/{id}` | – | `{"deleted": {"backend":1,"users":n,"agents":m}}` |
+| GET | `/admin/api/backends/{id}/users` | `?search=&active=true/false&limit=` | user mappings |
+| GET | `/admin/api/backends/{id}/agents` | same | agent mappings |
+| GET | `/admin/api/nginx` | – | routing table, problems, last reload status |
+| POST | `/admin/api/nginx/reload` | – | 202: regenerate the map and make nginx reload now (Force) |
+| GET | `/admin/api/jobs` | – | schedules + last run |
+| PATCH | `/admin/api/jobs/{name}` | `enabled`, `interval_secs` | schedule after the change |
+| POST | `/admin/api/jobs/{name}/run` | – | 202 `{"run_id": ...}`, 409 if already running |
+| GET | `/admin/api/runs` | `?task=&limit=` | run history |
+
+Examples:
 
 ```bash
-curl -u admin:secret -X POST http://localhost:8080/admin/api/backends -H "Content-Type: application/json" \
-     -d '{"name": "Dept A", "upstream_url": "https://dept-a.example.com:8443", "backend_id": "dept_a"}'
-curl -u admin:secret -X POST http://localhost:8080/admin/api/jobs/check_users_stream/run
+# Create a backend with its URL (password in the body)
+curl -X POST http://localhost:8080/admin/api/backends \
+     -H "Content-Type: application/json" \
+     -d '{"username":"admin","password":"password","name":"Backend A","upstream_url":"https://backend-a.hc.apac.bosch.com:8443"}'
+
+# Force reload nginx
+curl -u admin:password -X POST http://localhost:8080/admin/api/nginx/reload
+
+# Deactivate backend id=3 (Basic Auth)
+curl -u admin:password -X PATCH http://localhost:8080/admin/api/backends/3 \
+     -H "Content-Type: application/json" -d '{"is_active": false}'
+
+# Set the user sync interval to 10 minutes
+curl -u admin:password -X PATCH http://localhost:8080/admin/api/jobs/sync_all_backend_users \
+     -H "Content-Type: application/json" -d '{"interval_secs": 600}'
+
+# Run the agent sync now
+curl -u admin:password -X POST http://localhost:8080/admin/api/jobs/sync_all_backend_agents/run
 ```
 
-### 5.3 Backend sync API (consumed)
+Authentication error: `401 {"detail": "Invalid username or password."}`. Account missing from `.env`: `503`.
 
-`GET /internal/info`, `/internal/snapshot/{entity}`, `/internal/changes/{entity}`, `/internal/digest/{entity}` of
-each backend, always through nginx's internal listener `http://nginx:8080/t/<prefix_key>/internal/...`. The
-Router sends GET only and never follows redirects, checks `backend_id` against the registry, validates every page
-before writing it, applies each page with its cursor atomically, compares digest count and checksum, keeps the
-last known claims of an unreachable backend, and syncs from one replica only. The public listener answers 404 for
-`/t/*/internal/*`; the internal listener proxies GET only and verifies https backend certificates against the
-system CAs plus `deploy/certs/*.crt`.
+### 7.3 OpenAPI for Apidog
 
-## 6. Operations
+The OpenAPI 3.1 document is generated from the `api-contracts` package (`src/openapi/mod.rs`): 2 routing APIs and the admin APIs (`PUT` is an alias of `PATCH`, so it is declared too).
 
-| Task | Command |
+```bash
+# Option 1: write to a file (no database needed)
+docker compose -f docker-compose.dev.yml run --rm --no-deps router openapi > openapi.json
+
+# Option 2: over HTTP (admin account needed)
+curl -u admin:password http://localhost:8080/openapi.json -o openapi.json
+```
+
+In Apidog: **Import data → OpenAPI/Swagger**, then pick `openapi.json` (or paste the URL if Apidog can reach the server).
+
+- The document only **describes** the responses. They keep the Django REST Framework shape (`{"detail": ...}`, `{"mappings": [...]}`): handlers are unchanged and do not use the api-contracts `{"data": ...}` envelope.
+- Adding or changing an API: update the structs and `operations()` in `src/openapi/mod.rs`. The test `document_lists_every_route` fails if the route list in the test does not match the document.
+
+---
+
+## 8. Production deployment
+
+### 8.1 Prepare the server
+1. Install Docker + Compose v2.
+2. Copy the repository to the server.
+3. Put the HTTPS certificates in `ssl_certifactes/` (same file names as the Django version: `hc-c-008c0.hc.apac.bosch.com.pem` and `.key`).
+   This directory is **not** in the repository; take it from the old one.
+4. Create `.env` from `.env.example` and edit:
+   - `ADMIN_PASSWORD`: a strong password.
+   - `DATABASE_URL`: the production PostgreSQL.
+   - `NGINX_INTERNAL_BASE_URL=http://nginx:8080`.
+5. Keep `deploy/nginx/production/tenants/backends.map` **empty** (comments only). Backend addresses are set on the admin page in step 8.4.
+6. Create `secrets/sync-tokens/` and one token per backend (section 5). On Linux: `sudo chown -R 65532:65532 secrets/sync-tokens`.
+
+### 8.2 Reusing the Django database
+Point `DATABASE_URL` at the old database. On start, the Rust version:
+- **renames** the Django tables, keeping their data (existing backends and mappings are kept), together with their constraints, indexes and sequences:
+
+  | Old table | New table |
+  |---|---|
+  | `tenant_backend` | `backend` |
+  | `tenant_usertenantresolver` | `user_route` |
+  | `tenant_agenttenantresolver` | `agent_route` |
+  | `rust_periodic_task`, `rust_task_run`, `rust_sync_cursor` (earlier Rust versions) | `periodic_task`, `task_run`, `sync_cursor` |
+
+- adds the tables `periodic_task`, `task_run` and `sync_cursor` if missing, and the column `upstream_url` (default empty) to `backend`;
+- reads the old Celery beat schedule (if any) to create the sync schedules;
+- **does not touch** any other Django table (`auth_*`, `django_*`...).
+
+After the switch the old Django service can no longer use this database (its tables have new names).
+
+**Back up the database first**:
+
+```bash
+pg_dump "$DATABASE_URL" > backup_before_switch.sql
+```
+
+### 8.3 Switch over
+```bash
+# Stop the old Django stack (in the old repository directory)
+docker compose -f docker-compose.production.yml down
+
+# Start the Rust version (in the new repository directory)
+docker compose -f docker-compose.production.yml up -d --build
+docker compose -f docker-compose.production.yml logs -f router
+```
+
+The log must show `schedule created` (first start), `scheduler started` and `router listening`.
+
+### 8.4 Checks after the switch
+1. Open `https://<domain>/admin/`, sign in, and check that all backends are listed.
+   **Set the URL of every old backend.** Take the address from the old Django `backends.map`: the line `qlporzk7ct  hc-c-008c0.hc.apac.bosch.com:8443;`
+   becomes the URL `https://hc-c-008c0.hc.apac.bosch.com:8443` (the old production always used https). Without a URL, nginx returns 404 for that backend.
+2. Check that every backend has its sync token (section 5) and that its hash is configured on the backend.
+3. The "Nginx" tab must show **● OK**. In the "Schedules" tab click **Run now** for each sync job. In the "Run history" tab check `succeeded` with `failed: 0`.
+4. Call `/routing/resolve/agent` with a real agent_id: it must answer 200.
+5. Sign in from the frontend (the `/routing/resolve/user` flow). The frontend must use the new paths.
+
+### 8.5 Going back to Django
+The Rust version drops no Django table or column (it only adds `upstream_url` with a default and its own `rust_*` tables). Stop the Rust version and start the old Django stack on the same database.
+The `django_celery_beat_*` tables still hold the old schedule.
+
+---
+
+## 9. Daily operations
+
+| Task | Command (production: use `-f docker-compose.production.yml` instead of `-f docker-compose.dev.yml`) |
 |---|---|
-| Logs | `make prod-logs` |
-| Update | `git pull && make prod-up` |
-| Reload nginx | admin page, "Nginx" → Reload nginx |
-| Full resync | `docker compose -f docker-compose.prod.yml exec router labmango-router resync users` (or `agents`) |
-| Backends from the command line | `docker compose -f docker-compose.prod.yml exec router labmango-router backend list` |
-| Health | `docker compose ps` (`healthy`); `GET /readyz` checks the database |
-| Metrics | Prometheus scrapes `http://router:8000/metrics` from the Docker network |
+| Logs | `docker compose -f docker-compose.dev.yml logs -f router` |
+| Restart | `docker compose -f docker-compose.dev.yml restart router` |
+| Update code | `git pull && docker compose -f docker-compose.dev.yml up -d --build` |
+| Change admin password | edit `.env` → `docker compose -f docker-compose.dev.yml up -d` |
+| Add / edit / delete backend | admin page (nginx reloads by itself) |
+| Create a backend sync token | done with the backend on the admin page (button **Create token** if it is missing) |
+| Rotate a backend sync token | `docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out router sync-token create <prefix_key> --dir /out --force` |
+| Force nginx reload | admin page, Nginx tab, **Force reload nginx** |
+| See whether nginx reloaded | `docker compose -f docker-compose.dev.yml logs -f nginx` (lines `[watch-maps]`) |
+| Run a sync from the command line | `docker compose -f docker-compose.dev.yml exec router router sync-users` (or `sync-agents`) |
+| Health | `docker compose -f docker-compose.dev.yml ps` (STATUS must be `healthy`) |
 
-Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_applied_total`,
-`router_sync_resyncs_total`, `router_sync_errors_total`, `router_jwks_refresh_failures_total`,
-`router_sync_leader`, `router_sync_enabled`, `router_backends_active`, `router_backends_routed`,
-`router_conflicting_keys{entity}`.
+**One** running instance is enough. With several instances the scheduled sync still never runs twice (the database lets only one instance claim each scheduled run),
+but "Run now" may run in parallel on different instances.
 
-## 7. Troubleshooting
+---
 
-| Symptom | Cause | Fix |
+## 10. Troubleshooting
+
+| Symptom | Usual cause | Fix |
 |---|---|---|
-| `503 admin_disabled` | `ADMIN_USERNAME` / `ADMIN_PASSWORD` missing | set them, recreate the container |
-| `400 invalid_token` on every sign-in | Microsoft unreachable (proxy/CA), wrong `AAD_AUDIENCE`, or expired token | log line `ID token rejected`; set `HTTPS_PROXY` / CA certificates |
-| `404 not_routed` | the user is not published by any backend (no Entra binding, or not synced yet) | "Sync" tab; bind the user on the backend |
-| `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend |
-| CORS error in the browser | the frontend calls the Router from another origin | proxy through the frontend's nginx (`ROUTER_UPSTREAM`), or list the origin in `CORS_ALLOWED_ORIGINS` |
-| Sync `HTTP 401` / `403` | wrong token or Entra role | check the token file / hash or the role assignment |
-| Sync `reports backend_id "x", the registry expects "y"` | URL points at another backend, or wrong backend_id | fix it on the admin page |
-| Sync `HTTP 404` without error code | backend not routed by nginx | "Nginx" tab: set its URL |
-| Log `stream not advertised by the backend yet` | the backend does not publish the stream yet | nothing to do; checked every minute |
-| "Nginx" tab: no status | nginx does not run `entrypoint.sh` or does not share the `nginx_map` volume | check the compose file |
-| "Nginx" tab: ● ERROR | broken configuration; nginx keeps the previous one | read the error on the tab, fix, Reload |
-| Log `database not ready` | PostgreSQL not reachable | retried for about a minute; check `DATABASE_URL` |
+| Admin says "Admin is disabled..." (503) | `ADMIN_USERNAME` or `ADMIN_PASSWORD` missing | add them to `.env`, then `docker compose -f docker-compose.dev.yml up -d` |
+| Correct password still gives 401 | `.env` edited but the container was not recreated | `docker compose -f docker-compose.dev.yml up -d --force-recreate router` |
+| `/routing/resolve/user` always answers "Microsoft Token is invalid or expired" | Microsoft unreachable (proxy/CA), wrong `AAD_AUDIENCE`, or expired token | look for `JWKS refresh failed` in the log; set `HTTPS_PROXY` if the network needs it |
+| Sync error `Could not fetch ... for <prefix_key>` | backend has no URL, wrong URL, or wrong `NGINX_INTERNAL_BASE_URL` | check the Nginx tab; production must be `http://nginx:8080` |
+| Sync answers 401/403 for one backend | missing or wrong token file, or the hash on the backend does not match | check `secrets/sync-tokens/<prefix_key>` exists and is readable by user 65532; compare `sync-token hash <prefix_key>` with the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` |
+| `sync-token create` writes to a strange path on Windows | Git Bash path conversion | prefix the command with `MSYS_NO_PATHCONV=1` |
+| Admin says "... is listed in the static backends.map" when setting a URL | the static file still has a line for that backend | remove the line from `backends.map`, wait a few seconds, save again |
+| Nginx tab says "No status received from nginx yet" | nginx does not run `watch-maps.sh`, or does not share the `nginx_admin` volume | check `command` and `volumes` of nginx in the compose file |
+| Nginx tab shows ● ERROR `nginx -t failed` | wrong map file or configuration; nginx keeps the previous configuration | read the error on the tab, fix it, click Force |
+| Schedules do not run | `SYNC_ENABLED=false` or the schedule is disabled | the "Schedules" tab says so; enable it |
+| Log says `database not ready` | PostgreSQL not ready or wrong `DATABASE_URL` | the service retries 30 times (about 1 minute); check URL, user, password |
 
-## 8. Security
+---
 
-- One admin account sent with every request: use HTTPS, and restrict `/admin/` to the internal network:
+## 11. Security (minimum level, as required)
+
+- Admin uses **a single account** from `.env`, sent with every request. **HTTPS is mandatory** in production (configured in the production `nginx.conf`).
+- The browser keeps the credentials in `sessionStorage`. Closing the tab clears them; "Sign out" clears them at once.
+- Every wrong password makes the server wait 0.5 seconds and log `admin login failed`.
+- Sync tokens: one per backend, stored only on the Router; backends store only the SHA-256 (section 5).
+- Restrict `/admin/` (page and `/admin/api/`) to the internal network. Example for the production nginx:
 
   ```nginx
-  location ^~ /admin/ {
+  location ~ ^/admin/ {
       allow 10.0.0.0/8;
       deny all;
-      proxy_pass http://$router_upstream;
+      proxy_pass http://$tenant_svc;
       proxy_set_header Host $host;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
       proxy_set_header X-Forwarded-Proto $scheme;
   }
   ```
 
-- Failed admin sign-ins wait 0.5 s and are logged. The admin page keeps the credentials in `sessionStorage`.
-- `/internal/*` of the backends is never public; `/metrics` is not exposed by the public listener.
-- Secrets come from files or Docker secrets (`*_FILE`), never from the image or the repository. Routing keys are
-  never logged at INFO or above.
+---
 
-## 9. Code
+## 12. For developers
 
-- Admin UI: `src/admin/page.html` (embedded in the binary).
-- Schema: `src/db/schema.sql`, applied at every start; idempotent statements only.
-- A new endpoint: handler in its feature module, route in that module's `router()`, operation in
-  `src/openapi/mod.rs`, then `make openapi`.
+```bash
+cargo build                    # compile
+cargo test                     # unit tests
+TEST_DATABASE_URL=postgres://user:pass@localhost:5432/test_db cargo test   # adds database tests (DELETES data in that DB)
+cargo run -- serve             # run directly, reads .env in the current directory
+cargo run -- --help            # commands: serve, migrate, sync-users, sync-agents, backend, sync-token, openapi ...
+```
+
+- Admin UI: `src/admin/page.html`. It is embedded in the binary, so rebuild after a change.
+- New table or column: `src/db/schema.sql`. Only use `CREATE ... IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`, the file runs on every start.
+- New feature: create its own directory in `src/` (handlers in `admin/` or `routing/`, queries in `db/`), then register its routes in its `mod.rs`.

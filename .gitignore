@@ -1,8 +1,7 @@
 /target/
-target/
 /.cargo/
 .env
 .deploy-*/
-ssl_certificates/
-secrets/
+ssl_certifactes/*.key
 *.tmp
+secrets/
