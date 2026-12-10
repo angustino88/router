@@ -60,6 +60,8 @@
   .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
   .hidden { display: none !important; }
   details summary { cursor: pointer; color: var(--accent); }
+  .panel.tokens { border-color: var(--accent); }
+  td.hash { word-break: break-all; min-width: 260px; }
 </style>
 </head>
 <body>
@@ -103,7 +105,21 @@
           <button class="btn primary" type="submit">Create</button>
         </form>
         <div class="hint">prefix_key is generated automatically (10 characters). With a URL, nginx picks up the backend within a few seconds
-          (<code>/t/&lt;prefix_key&gt;/…</code> → URL). Editing, deactivating or deleting a backend updates nginx automatically too.</div>
+          (<code>/t/&lt;prefix_key&gt;/…</code> → URL). Editing, deactivating or deleting a backend updates nginx automatically too.
+          Its sync token is created at the same time; its SHA-256 is shown below for 2 minutes.</div>
+        <div class="hint warn hidden" id="tokens-disabled">ROUTING_SYNC_TOKENS_DIR is not set: sync tokens cannot be created here.</div>
+      </div>
+
+      <div class="panel tokens hidden" id="tokens-panel">
+        <h2>New sync token hashes</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>prefix_key</th><th>SHA-256</th><th></th><th>Disappears in</th></tr></thead>
+            <tbody id="tokens-body"></tbody>
+          </table>
+        </div>
+        <div class="hint">Add the SHA-256 to <code>ROUTING_SYNC_STATIC_TOKEN_HASHES</code> of that backend and restart it.
+          The token itself is stored in <code>secrets/sync-tokens/&lt;prefix_key&gt;</code>; each hash disappears from this page 2 minutes after it was created.</div>
       </div>
 
       <div class="panel">
@@ -301,12 +317,66 @@
     if (tab === "runs") { loadRuns(); pollTimer = setInterval(loadRuns, 5000); }
   }
 
+  // ---- sync token hashes shown for 2 minutes (the server keeps the list, so a reload shows it again)
+  let tokenState = { enabled: true, missing: new Set() }, shownTokens = [], tokenTimer = null;
+  function setShownTokens(list) {
+    const now = Date.now();
+    shownTokens = (list || []).map((t) => ({ ...t, until: now + t.expires_in * 1000 }));
+    renderTokens();
+  }
+  function addShownToken(t) {
+    setShownTokens([...shownTokens.filter((x) => x.prefix_key !== t.prefix_key)
+      .map((x) => ({ ...x, expires_in: Math.max(0, (x.until - Date.now()) / 1000) })), t]);
+  }
+  const countdown = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+  function renderTokens() {
+    shownTokens = shownTokens.filter((t) => t.until > Date.now());
+    $("tokens-panel").classList.toggle("hidden", !shownTokens.length);
+    $("tokens-body").innerHTML = shownTokens.map((t, i) => `
+      <tr>
+        <td>${esc(t.name)}</td>
+        <td class="mono">${esc(t.prefix_key)}</td>
+        <td class="mono hash">${esc(t.sha256)}</td>
+        <td><button class="btn" data-copy="${i}">Copy</button></td>
+        <td class="mono" data-left="${i}">${countdown(t.until - Date.now())}</td>
+      </tr>`).join("");
+    clearInterval(tokenTimer);
+    if (shownTokens.length) tokenTimer = setInterval(tickTokens, 1000);
+  }
+  function tickTokens() {
+    // Only the countdown cells change, so a hash can still be selected by hand while the timer runs.
+    if (shownTokens.some((t) => t.until <= Date.now())) { renderTokens(); return; }
+    shownTokens.forEach((t, i) => { const c = document.querySelector(`[data-left="${i}"]`); if (c) c.textContent = countdown(t.until - Date.now()); });
+  }
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+    // navigator.clipboard needs HTTPS or localhost; fall back to the old way.
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    ta.remove();
+    return ok;
+  }
+  $("tokens-body").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-copy]");
+    const t = btn && shownTokens[Number(btn.dataset.copy)];
+    if (!t) return;
+    if (await copyText(t.sha256)) toast(`SHA-256 of ${t.prefix_key} copied`);
+    else toast("Could not copy; select the hash and copy it by hand.", true);
+  });
+
   // ---- backends
   let backends = [], gitTargets = {};
   async function loadBackends() {
     try {
       const [b, n] = await Promise.all([api("GET", "/admin/api/backends"), api("GET", "/admin/api/nginx")]);
       backends = b.backends;
+      const st = b.sync_tokens || {};
+      tokenState = { enabled: st.enabled !== false, missing: new Set(st.missing || []) };
+      $("tokens-disabled").classList.toggle("hidden", tokenState.enabled);
+      setShownTokens(st.shown);
       gitTargets = {};
       n.entries.filter((e) => e.source === "git").forEach((e) => (gitTargets[e.prefix_key] = e.target));
       renderBackends();
@@ -318,7 +388,7 @@
     body.innerHTML = backends.map((b) => `
       <tr>
         <td>${b.id}</td>
-        <td class="mono">${esc(b.prefix_key)}</td>
+        <td class="mono">${esc(b.prefix_key)}${noToken(b) ? ' <span class="chip warn">no sync token</span>' : ""}</td>
         <td>${esc(b.name)}</td>
         <td>${urlCell(b)}</td>
         <td>${b.is_active ? '<span class="ok">● active</span>' : '<span class="muted">○ inactive</span>'}</td>
@@ -329,10 +399,12 @@
         <td><div class="actions">
           <button class="btn" data-act="edit" data-id="${b.id}">Edit</button>
           <button class="btn" data-act="map" data-id="${b.id}">Mapping</button>
+          ${noToken(b) ? `<button class="btn" data-act="token" data-id="${b.id}">Create token</button>` : ""}
           <button class="btn danger" data-act="del" data-id="${b.id}">Delete</button>
         </div></td>
       </tr>`).join("");
   }
+  const noToken = (b) => tokenState.enabled && tokenState.missing.has(b.prefix_key);
   function urlCell(b) {
     if (gitTargets[b.prefix_key]) return `<span class="mono">${esc(gitTargets[b.prefix_key])}</span> <span class="chip">backends.map</span>`;
     if (b.upstream_url) return `<span class="mono">${esc(b.upstream_url)}</span>` + (b.is_active ? "" : ' <span class="chip muted">not routed (inactive)</span>');
@@ -353,7 +425,16 @@
     if (btn.dataset.act === "edit") openEdit(b);
     if (btn.dataset.act === "map") openMappings(b);
     if (btn.dataset.act === "del") deleteBackend(b);
+    if (btn.dataset.act === "token") createToken(b);
   });
+  async function createToken(b) {
+    try {
+      const t = await api("POST", `/admin/api/backends/${b.id}/sync-token`);
+      addShownToken(t);
+      toast(`Sync token created for "${b.name}"`);
+    } catch (err) { toast(err.message, true); }
+    loadBackends();
+  }
 
   $("create-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -366,7 +447,9 @@
       });
       $("c-name").value = ""; $("c-url").value = "";
       const extra = mapResult(b);
-      if (extra !== null) toast(`Created "${b.name}" – prefix_key: ${b.prefix_key}${extra}`);
+      if (b.sync_token) addShownToken(b.sync_token);
+      if (b.sync_token_error) toast(`Created "${b.name}" (${b.prefix_key}), but its sync token was not: ${b.sync_token_error}`, true);
+      else if (extra !== null) toast(`Created "${b.name}" – prefix_key: ${b.prefix_key}${extra}`);
       loadBackends();
     } catch (err) { toast(err.message, true); }
   });

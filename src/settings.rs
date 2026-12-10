@@ -31,7 +31,7 @@ pub struct Settings {
     pub backend_sync_read_timeout: Duration,
     /// Folder of per-backend sync tokens (`ROUTING_SYNC_TOKENS_DIR`): the file `<dir>/<prefix_key>` holds the
     /// bearer credential sent to that backend's `/internal/*` routing sync API. Read on every request, so a new
-    /// or replaced file needs no restart. Create the files with `tenant-resolver sync-token create`.
+    /// or replaced file needs no restart. Create the files with `router sync-token create`.
     pub routing_sync_tokens_dir: Option<String>,
     /// Fallback credential for a backend without its own token file (`ROUTING_SYNC_TOKEN`). Not recommended:
     /// every backend sees the token it receives, so a shared one lets any backend read the others' streams.

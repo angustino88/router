@@ -1,4 +1,4 @@
-//! Tenant Resolver: routes users and agents to their department backend.
+//! Router: routes users and agents to their department backend.
 //!
 //! Source layout (one folder per feature):
 //!
@@ -10,6 +10,7 @@
 //! | [`nginx`]   | nginx backend map files |
 //! | [`openapi`] | OpenAPI document built from `api-contracts` (`openapi` command, `GET /openapi.json`) |
 //! | [`db`]      | PostgreSQL schema and queries |
+//! | [`sync_tokens`] | per-backend sync token files (`sync-token` command, admin page) |
 //! | [`http`]    | server assembly and DRF-compatible request/error helpers |
 //! | [`app`], [`cli`], [`settings`], [`state`] | start-up, commands, configuration, shared state |
 
@@ -24,6 +25,7 @@ mod openapi;
 mod routing;
 mod settings;
 mod state;
+mod sync_tokens;
 
 use std::time::Duration;
 
@@ -33,7 +35,7 @@ use clap::{Parser, Subcommand};
 use crate::{jobs::sync::Task, settings::Settings};
 
 #[derive(Parser)]
-#[command(name = "tenant-resolver", version, about = "Tenant Resolver service")]
+#[command(name = "router", version, about = "Router service")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,

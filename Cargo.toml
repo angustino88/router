@@ -1,12 +1,12 @@
 [package]
-name = "tenant-resolver"
+name = "router"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Tenant Resolver (Rust port of the Django tenant_resolver_service)"
+description = "Router (Rust port of the Django tenant_resolver_service)"
 
 [[bin]]
-name = "tenant-resolver"
+name = "router"
 path = "src/main.rs"
 
 [dependencies]

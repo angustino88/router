@@ -2,6 +2,9 @@
 //!
 //! Every change regenerates the nginx map right away, so a new or edited `upstream_url` is routed by
 //! nginx within a few seconds (the nginx watcher reloads on file change).
+//!
+//! Creating a backend also creates its sync token file and returns the token's SHA-256, which the page shows
+//! for a short time (see [`crate::sync_tokens`]).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -24,6 +27,7 @@ use crate::{
     http::drf::{detail, field_error},
     jobs,
     state::AppState,
+    sync_tokens::CreateError,
 };
 
 /// Regenerates the nginx map after a change. A failure does not undo the database change; it is
@@ -38,16 +42,28 @@ async fn refresh_nginx_map(s: &AppState) -> Value {
     }
 }
 
-fn with_map(mut body: Value, map: Value) -> Value {
+fn with_map(body: Value, map: Value) -> Value {
+    with_field(body, "nginx_map", map)
+}
+
+fn with_field(mut body: Value, key: &str, value: Value) -> Value {
     if let Value::Object(m) = &mut body {
-        m.insert("nginx_map".into(), map);
+        m.insert(key.into(), value);
     }
     body
 }
 
 pub(super) async fn list(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     tri!(authorize(&s, &headers, None).await);
-    Json(json!({"backends": db!(backend_db::list_views(&s.pool).await)})).into_response()
+    let backends = db!(backend_db::list_views(&s.pool).await);
+    let missing: Vec<&str> =
+        backends.iter().map(|b| b.prefix_key.as_str()).filter(|k| !s.sync_tokens.has_token(k)).collect();
+    let sync_tokens = json!({
+        "enabled": s.sync_tokens.enabled(),
+        "missing": missing,
+        "shown": s.sync_tokens.shown(),
+    });
+    Json(json!({"backends": backends, "sync_tokens": sync_tokens})).into_response()
 }
 
 pub(super) async fn get_one(State(s): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
@@ -78,7 +94,19 @@ pub(super) async fn create(State(s): State<Arc<AppState>>, headers: HeaderMap, b
                 tracing::info!(id, prefix_key = %key, name = %name, "backend created");
                 let view = db!(backend_db::get_view(&s.pool, id).await);
                 let map = refresh_nginx_map(&s).await;
-                let body = with_map(serde_json::to_value(view).unwrap_or(Value::Null), map);
+                let mut body = with_map(serde_json::to_value(view).unwrap_or(Value::Null), map);
+                // The backend stays created when the token file cannot be written: the page shows the error
+                // and offers "Create token" on that row.
+                match s.sync_tokens.create(&key, &name) {
+                    Ok(t) => {
+                        tracing::info!(prefix_key = %key, "sync token created");
+                        body = with_field(body, "sync_token", json!(t));
+                    }
+                    Err(e) => {
+                        tracing::warn!(prefix_key = %key, "sync token not created: {e}");
+                        body = with_field(body, "sync_token_error", json!(e.to_string()));
+                    }
+                }
                 return (StatusCode::CREATED, Json(body)).into_response();
             }
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => continue,
@@ -131,13 +159,46 @@ pub(super) async fn delete(
 ) -> Response {
     tri!(authorize_with_body(&s, &headers, &body).await);
     let Some(id) = parse_id(&id) else { return not_found("Backend") };
+    let prefix_key = db!(backend_db::backend_prefix_key(&s.pool, id).await);
     let counts = db!(backend_db::delete(&s.pool, id).await);
     if counts.backend == 0 {
         return not_found("Backend");
     }
+    // The token file is kept on disk; only the hash shown on the page is dropped.
+    if let Some(key) = prefix_key {
+        s.sync_tokens.forget(&key);
+    }
     tracing::info!(id, users = counts.users, agents = counts.agents, "backend deleted");
     let map = refresh_nginx_map(&s).await;
     Json(json!({"deleted": counts, "nginx_map": map})).into_response()
+}
+
+/// `POST /admin/api/backends/{id}/sync-token`: creates the sync token of a backend that has none (for example
+/// when the file could not be written at creation). Replacing an existing token stays a CLI task.
+pub(super) async fn create_sync_token(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tri!(authorize_with_body(&s, &headers, &body).await);
+    let Some(id) = parse_id(&id) else { return not_found("Backend") };
+    let Some(backend) = db!(backend_db::get_view(&s.pool, id).await) else { return not_found("Backend") };
+    match s.sync_tokens.create(&backend.prefix_key, &backend.name) {
+        Ok(t) => {
+            tracing::info!(prefix_key = %backend.prefix_key, "sync token created");
+            (StatusCode::CREATED, Json(t)).into_response()
+        }
+        Err(e) => {
+            let status = match e {
+                CreateError::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
+                CreateError::Exists => StatusCode::CONFLICT,
+                CreateError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            tracing::warn!(prefix_key = %backend.prefix_key, "sync token not created: {e}");
+            detail(status, e.to_string())
+        }
+    }
 }
 
 async fn list_mappings(s: &AppState, kind: Kind, id: &str, q: &HashMap<String, String>) -> Response {

@@ -1,4 +1,4 @@
-# Tenant Resolver (Rust) - Reading and deploying with Docker
+# Router (Rust) - Reading and deploying with Docker
 
 The Rust version replaces the **whole** old Django service: routing API, admin page, Celery worker, Celery beat and Redis.
 The system is down to 2 containers (Rust + Nginx), plus an external PostgreSQL.
@@ -11,7 +11,7 @@ Add a backend on the admin page (with its URL) and nginx picks it up within seco
 ```mermaid
 flowchart LR
     U["User / Agent / Admin"] --> NG["Nginx"]
-    NG -->|"Find the backend of a user/agent"| TR["Tenant Resolver (Rust)"]
+    NG -->|"Find the backend of a user/agent"| TR["Router (Rust)"]
     NG -->|"Admin page"| TR
     NG -->|"Business API calls"| BE["Tenant backends"]
     TR -->|"Read / write"| DB[("PostgreSQL")]
@@ -27,7 +27,7 @@ flowchart LR
 | `/admin/` page + admin API | Django admin | create / edit / delete backends, view mappings, edit sync schedules |
 | Scheduler | Celery beat | schedules stored in the database, edited on the admin page |
 | Task runner | Celery worker | runs user/agent sync in the background |
-| Run history | Celery result backend (Redis) | table `rust_task_run`, shown in the "Run history" tab |
+| Run history | Celery result backend (Redis) | table `task_run`, shown in the "Run history" tab |
 | Nginx routing table | editing `backends.map` by hand | backend URL stored in the database, Rust generates the map file, nginx reloads by itself |
 
 ---
@@ -38,7 +38,7 @@ flowchart LR
 .
 ├── README.md
 ├── Cargo.toml, Cargo.lock, rustfmt.toml   ← Rust project
-├── Dockerfile, .dockerignore              ← Tenant Resolver image
+├── Dockerfile, .dockerignore              ← Router image
 ├── docker-compose.dev.yml                 ← local / dev (external PostgreSQL)
 ├── docker-compose.production.yml          ← production (external PostgreSQL, HTTPS)
 ├── .env.example                           ← configuration template, copy to .env
@@ -75,7 +75,7 @@ flowchart LR
     ├── db/            PostgreSQL
     │   ├── schema.sql     creates/upgrades tables (runs on every start)
     │   ├── routing.rs     queries for the main API
-    │   ├── backends.rs    table tenant_backend
+    │   ├── backends.rs    table backend
     │   ├── mappings.rs    user/agent mappings
     │   └── jobs.rs        schedules and run history
     └── http/          router assembly, Django REST Framework style errors
@@ -93,7 +93,7 @@ Requirements: Docker Engine + Docker Compose v2, and a reachable PostgreSQL. The
 cp .env.example .env
 # Edit .env: at least ADMIN_PASSWORD and DATABASE_URL
 docker compose -f docker-compose.dev.yml up -d --build
-docker compose -f docker-compose.dev.yml logs -f tenant_resolver nginx     # follow logs, Ctrl+C to quit
+docker compose -f docker-compose.dev.yml logs -f router nginx     # follow logs, Ctrl+C to quit
 ```
 
 The compose files do **not** start a PostgreSQL container. Point `DATABASE_URL` at an existing database;
@@ -115,7 +115,7 @@ Sign in with `ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`.
 ## 4. The `.env` file
 
 All configuration lives in `.env`. **After editing, run `docker compose -f docker-compose.dev.yml up -d`**: Compose sees the change and recreates the container.
-(If nothing changes, run `docker compose -f docker-compose.dev.yml up -d --force-recreate tenant_resolver`.)
+(If nothing changes, run `docker compose -f docker-compose.dev.yml up -d --force-recreate router`.)
 
 | Variable | Required | Meaning |
 |---|---|---|
@@ -143,44 +143,55 @@ Each core backend protects its `/internal/*` endpoints with a static Bearer toke
 
 | Side | Keeps | Where |
 |---|---|---|
-| Router | the token itself | file `secrets/sync-tokens/<prefix_key>` (mounted read-only at `/run/secrets/sync-tokens`) |
+| Router | the token itself | file `secrets/sync-tokens/<prefix_key>` (mounted writable at `/run/secrets/sync-tokens`) |
 | Backend | only its SHA-256 (hex) | `ROUTING_SYNC_STATIC_TOKEN_HASHES` in the backend's own configuration |
 
 The Router reads the file on **every** sync request: creating or rotating a token needs no restart.
 
 ### 5.1 Create a token for a backend
 
-1. Create the backend on the admin page and copy its `prefix_key` (e.g. `qlporzk7ct`).
-2. Generate the token (32 random bytes, URL-safe base64). The command prints the token file path and the SHA-256 for the backend:
+**On the admin page (normal way).** Creating a backend on the "Backend" tab also creates its token:
 
-   ```bash
-   # With Docker (no database needed)
-   mkdir -p secrets/sync-tokens
-   docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
-       tenant_resolver sync-token create qlporzk7ct --dir /out
+1. Fill in the form and click **Create**. The Router generates the token (32 random bytes, URL-safe base64)
+   and writes it to `secrets/sync-tokens/<prefix_key>`.
+2. The **"New sync token hashes"** panel shows the backend's name, `prefix_key` and SHA-256, with a **Copy** button
+   and a countdown. Each hash disappears **2 minutes** after it was created. Backends created within those 2 minutes are listed together.
+   The list is kept in the Router's memory only: reloading the page shows it again, restarting the Router clears it.
+3. Put the SHA-256 into the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` and restart that backend.
+4. Within one long-poll cycle the Router syncs the backend. Check the "Run history" tab or `docker compose -f docker-compose.dev.yml logs -f router`.
 
-   # Or with a local build
-   tenant-resolver sync-token create qlporzk7ct        # writes to $ROUTING_SYNC_TOKENS_DIR or ./secrets/sync-tokens
-   ```
+The token itself is never shown. A backend without a token file (e.g. created with the CLI, or when the file could not be written)
+shows the chip **no sync token** and a **Create token** button, which does the same thing for that backend.
 
-   - **Linux:** the container runs as user 65532, so make the files readable by it:
-     `sudo chown -R 65532:65532 secrets/sync-tokens`
-   - **Windows Git Bash:** prefix the docker command with `MSYS_NO_PATHCONV=1`, otherwise Git Bash rewrites `/out` into a Windows path.
-3. Put the printed SHA-256 into the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` and restart that backend.
-4. Within one long-poll cycle the Router syncs the backend. Check the "Run history" tab or `docker compose -f docker-compose.dev.yml logs -f tenant_resolver`.
+The Router must be able to write the folder:
+- The compose files mount `./secrets/sync-tokens` **without** `:ro`.
+- **Linux:** the container runs as user 65532: `mkdir -p secrets/sync-tokens && sudo chown -R 65532:65532 secrets/sync-tokens` (once).
+  Otherwise the page says "Could not write the sync token file: ... Permission denied"; the backend is still created, fix the owner and click **Create token**.
+- Outside Docker, set `ROUTING_SYNC_TOKENS_DIR`; without it the page cannot create tokens and says so.
+
+**With the CLI** (no database needed), for example on a machine without the admin page:
+
+```bash
+mkdir -p secrets/sync-tokens
+docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
+    router sync-token create qlporzk7ct --dir /out      # prints the file path and the SHA-256
+router sync-token create qlporzk7ct                    # local build: $ROUTING_SYNC_TOKENS_DIR or ./secrets/sync-tokens
+```
+
+- **Windows Git Bash:** prefix the docker command with `MSYS_NO_PATHCONV=1`, otherwise Git Bash rewrites `/out` into a Windows path.
 
 Print the hash of an existing token again:
 
 ```bash
 docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
-    tenant_resolver sync-token hash qlporzk7ct --dir /out
+    router sync-token hash qlporzk7ct --dir /out
 ```
 
 ### 5.2 Rotate a token
 
 ```bash
 docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out \
-    tenant_resolver sync-token create qlporzk7ct --dir /out --force
+    router sync-token create qlporzk7ct --dir /out --force
 ```
 
 Then replace the hash on the backend. Between the two steps that backend answers 401 and its sync waits;
@@ -189,6 +200,8 @@ to avoid the gap, add the new hash on the backend first (if it accepts a comma-s
 ### 5.3 Rules
 
 - `create` refuses to overwrite an existing token without `--force`, and rejects anything that is not a valid `prefix_key`.
+  The admin page never overwrites a token: rotation is only done with the CLI (5.2).
+- Deleting a backend on the admin page keeps its token file; delete `secrets/sync-tokens/<prefix_key>` by hand if you want.
 - Token files are written with mode `0400`. `secrets/` is in `.gitignore` and `.dockerignore`: never commit it.
 - A backend without a token file uses `ROUTING_SYNC_TOKEN` if it is set; otherwise sync is sent without a token and the backend answers 401.
   The log then names the expected file: `<ROUTING_SYNC_TOKENS_DIR>/<prefix_key>`.
@@ -201,7 +214,7 @@ to avoid the gap, add the new hash on the backend first (if it accepts a comma-s
 - **Add backend:** enter a name and the **backend URL** (`http://host:port` or `https://host:port`), then click Create.
   The `prefix_key` is generated (10 characters a-z0-9), like in Django admin.
   A few seconds later `https://<domain>/t/<prefix_key>/...` is forwarded to that URL.
-  Then create its sync token (section 5).
+  Its sync token is created at the same time and its SHA-256 is shown for 2 minutes (section 5).
 - **Edit:** change name, URL, Active, `computer_sync_version`. The `prefix_key` cannot be changed. Clearing the URL stops nginx from routing that backend.
 - **Deactivating** a backend also stops nginx routing it, and sync skips it.
 - **Delete:** you must type the `prefix_key` again to confirm. **All user/agent mappings of that backend are deleted too** (like Django's CASCADE).
@@ -209,7 +222,7 @@ to avoid the gap, add the new hash on the backend first (if it accepts a comma-s
 - **URL (nginx)** column: if it shows nothing, nginx returns 404 for that backend. Setting the URL fixes it.
 
 ### "Nginx" tab: how nginx is updated
-**The database is the single source of truth.** Tenant Resolver generates the nginx map file (`backends.admin.map`, in the Docker volume `nginx_admin`)
+**The database is the single source of truth.** Router generates the nginx map file (`backends.admin.map`, in the Docker volume `nginx_admin`)
 from the **active** backends that have a URL. The file is regenerated at three moments:
 1. **Immediately** when a backend is created, edited or deleted.
 2. **Periodically** by the `render_nginx_map` job (default 60 seconds, editable in the "Schedules" tab). The job only writes when the content really changes.
@@ -239,7 +252,7 @@ The main sync does **not** run on a schedule any more; it runs continuously by l
 every active backend has 2 loops (`users`, `agents`). The first time (no cursor yet) it downloads
 `/internal/snapshot/{entity}` and then replays `/internal/changes`; after that it keeps calling
 `/internal/changes/{entity}?since=<version>&epoch=<epoch>&wait=30`, applying the changes and the cursor
-in one transaction. On `mode: "reset"` it downloads everything again. Cursors are stored in the table `rust_sync_cursor`.
+in one transaction. On `mode: "reset"` it downloads everything again. Cursors are stored in the table `sync_cursor`.
 
 Stored data: keys only. A user is `entra:<tid>:<oid>` (column `user_id`), an agent is the agent's UUID (column `agent_id`).
 `/routing/resolve/user` builds the key from the `tid` and `oid` claims of the id_token.
@@ -338,7 +351,7 @@ The OpenAPI 3.1 document is generated from the `api-contracts` package (`src/ope
 
 ```bash
 # Option 1: write to a file (no database needed)
-docker compose -f docker-compose.dev.yml run --rm --no-deps tenant_resolver openapi > openapi.json
+docker compose -f docker-compose.dev.yml run --rm --no-deps router openapi > openapi.json
 
 # Option 2: over HTTP (admin account needed)
 curl -u admin:password http://localhost:8080/openapi.json -o openapi.json
@@ -367,10 +380,20 @@ In Apidog: **Import data → OpenAPI/Swagger**, then pick `openapi.json` (or pas
 
 ### 8.2 Reusing the Django database
 Point `DATABASE_URL` at the old database. On start, the Rust version:
-- **uses as is** the tables `tenant_backend`, `tenant_usertenantresolver`, `tenant_agenttenantresolver`, so existing backends and mappings are kept;
-- adds the tables `rust_periodic_task`, `rust_task_run` and `rust_sync_cursor`, and the column `upstream_url` (default empty) to `tenant_backend`. Django ignores this column;
+- **renames** the Django tables, keeping their data (existing backends and mappings are kept), together with their constraints, indexes and sequences:
+
+  | Old table | New table |
+  |---|---|
+  | `tenant_backend` | `backend` |
+  | `tenant_usertenantresolver` | `user_route` |
+  | `tenant_agenttenantresolver` | `agent_route` |
+  | `rust_periodic_task`, `rust_task_run`, `rust_sync_cursor` (earlier Rust versions) | `periodic_task`, `task_run`, `sync_cursor` |
+
+- adds the tables `periodic_task`, `task_run` and `sync_cursor` if missing, and the column `upstream_url` (default empty) to `backend`;
 - reads the old Celery beat schedule (if any) to create the sync schedules;
 - **does not touch** any other Django table (`auth_*`, `django_*`...).
+
+After the switch the old Django service can no longer use this database (its tables have new names).
 
 **Back up the database first**:
 
@@ -385,10 +408,10 @@ docker compose -f docker-compose.production.yml down
 
 # Start the Rust version (in the new repository directory)
 docker compose -f docker-compose.production.yml up -d --build
-docker compose -f docker-compose.production.yml logs -f tenant_resolver
+docker compose -f docker-compose.production.yml logs -f router
 ```
 
-The log must show `schedule created` (first start), `scheduler started` and `tenant resolver listening`.
+The log must show `schedule created` (first start), `scheduler started` and `router listening`.
 
 ### 8.4 Checks after the switch
 1. Open `https://<domain>/admin/`, sign in, and check that all backends are listed.
@@ -409,15 +432,16 @@ The `django_celery_beat_*` tables still hold the old schedule.
 
 | Task | Command (production: use `-f docker-compose.production.yml` instead of `-f docker-compose.dev.yml`) |
 |---|---|
-| Logs | `docker compose -f docker-compose.dev.yml logs -f tenant_resolver` |
-| Restart | `docker compose -f docker-compose.dev.yml restart tenant_resolver` |
+| Logs | `docker compose -f docker-compose.dev.yml logs -f router` |
+| Restart | `docker compose -f docker-compose.dev.yml restart router` |
 | Update code | `git pull && docker compose -f docker-compose.dev.yml up -d --build` |
 | Change admin password | edit `.env` → `docker compose -f docker-compose.dev.yml up -d` |
 | Add / edit / delete backend | admin page (nginx reloads by itself) |
-| Create / rotate a backend sync token | `docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out tenant_resolver sync-token create <prefix_key> --dir /out [--force]` |
+| Create a backend sync token | done with the backend on the admin page (button **Create token** if it is missing) |
+| Rotate a backend sync token | `docker compose -f docker-compose.dev.yml run --rm --no-deps -v ./secrets/sync-tokens:/out router sync-token create <prefix_key> --dir /out --force` |
 | Force nginx reload | admin page, Nginx tab, **Force reload nginx** |
 | See whether nginx reloaded | `docker compose -f docker-compose.dev.yml logs -f nginx` (lines `[watch-maps]`) |
-| Run a sync from the command line | `docker compose -f docker-compose.dev.yml exec tenant_resolver tenant-resolver sync-users` (or `sync-agents`) |
+| Run a sync from the command line | `docker compose -f docker-compose.dev.yml exec router router sync-users` (or `sync-agents`) |
 | Health | `docker compose -f docker-compose.dev.yml ps` (STATUS must be `healthy`) |
 
 **One** running instance is enough. With several instances the scheduled sync still never runs twice (the database lets only one instance claim each scheduled run),
@@ -430,7 +454,7 @@ but "Run now" may run in parallel on different instances.
 | Symptom | Usual cause | Fix |
 |---|---|---|
 | Admin says "Admin is disabled..." (503) | `ADMIN_USERNAME` or `ADMIN_PASSWORD` missing | add them to `.env`, then `docker compose -f docker-compose.dev.yml up -d` |
-| Correct password still gives 401 | `.env` edited but the container was not recreated | `docker compose -f docker-compose.dev.yml up -d --force-recreate tenant_resolver` |
+| Correct password still gives 401 | `.env` edited but the container was not recreated | `docker compose -f docker-compose.dev.yml up -d --force-recreate router` |
 | `/routing/resolve/user` always answers "Microsoft Token is invalid or expired" | Microsoft unreachable (proxy/CA), wrong `AAD_AUDIENCE`, or expired token | look for `JWKS refresh failed` in the log; set `HTTPS_PROXY` if the network needs it |
 | Sync error `Could not fetch ... for <prefix_key>` | backend has no URL, wrong URL, or wrong `NGINX_INTERNAL_BASE_URL` | check the Nginx tab; production must be `http://nginx:8080` |
 | Sync answers 401/403 for one backend | missing or wrong token file, or the hash on the backend does not match | check `secrets/sync-tokens/<prefix_key>` exists and is readable by user 65532; compare `sync-token hash <prefix_key>` with the backend's `ROUTING_SYNC_STATIC_TOKEN_HASHES` |

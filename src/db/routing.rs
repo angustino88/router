@@ -24,8 +24,8 @@ fn mapping(name: String, prefix_key: &str) -> Mapping {
 pub async fn active_backends_by_user_key(pool: &PgPool, key: &str) -> Result<Vec<Mapping>, sqlx::Error> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT b.name, b.prefix_key
-           FROM tenant_usertenantresolver r
-           JOIN tenant_backend b ON b.id = r.backend_id
+           FROM user_route r
+           JOIN backend b ON b.id = r.backend_id
           WHERE r.user_id = $1 AND r.is_active AND b.is_active
           ORDER BY r.id",
     )
@@ -45,8 +45,8 @@ pub async fn active_backends_by_agent_id(pool: &PgPool, agent_id: &str) -> Resul
     };
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT b.name, b.prefix_key
-           FROM tenant_agenttenantresolver r
-           JOIN tenant_backend b ON b.id = r.backend_id
+           FROM agent_route r
+           JOIN backend b ON b.id = r.backend_id
           WHERE r.agent_id = $1 AND r.is_active AND b.is_active
           ORDER BY r.id",
     )

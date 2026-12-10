@@ -6,11 +6,12 @@
 //! | Method | Path | |
 //! |---|---|---|
 //! | GET, POST | /admin/api/session                  | check credentials |
-//! | GET    | /admin/api/backends                    | list backends |
-//! | POST   | /admin/api/backends                    | create (`name`, `upstream_url`, `is_active`, `computer_sync_version`) |
+//! | GET    | /admin/api/backends                    | list backends + sync token state (`missing`, hashes still `shown`) |
+//! | POST   | /admin/api/backends                    | create (`name`, `upstream_url`, `is_active`, `computer_sync_version`); also creates its sync token |
 //! | GET    | /admin/api/backends/{id}               | one backend |
 //! | PATCH  | /admin/api/backends/{id}               | update (same fields, all optional; `prefix_key` is read-only) |
 //! | DELETE | /admin/api/backends/{id}               | delete with its user/agent mappings |
+//! | POST   | /admin/api/backends/{id}/sync-token    | create the sync token of a backend that has none (201, 409 if it exists) |
 //! | GET    | /admin/api/backends/{id}/users         | user mappings (`search`, `active`, `limit`) |
 //! | GET    | /admin/api/backends/{id}/agents        | agent mappings (`search`, `active`, `limit`) |
 //! | GET    | /admin/api/nginx                       | nginx map entries + last reload status |
@@ -103,6 +104,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/admin/api/backends/:id",
             get(backends::get_one).patch(backends::update).put(backends::update).delete(backends::delete),
         )
+        .route("/admin/api/backends/:id/sync-token", post(backends::create_sync_token))
         .route("/admin/api/backends/:id/users", get(backends::list_users))
         .route("/admin/api/backends/:id/agents", get(backends::list_agents))
         .route("/admin/api/nginx", get(nginx::status))

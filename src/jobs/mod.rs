@@ -1,9 +1,9 @@
 //! Background jobs: replacement for Celery worker + Celery beat + result backend.
 //!
 //!
-//! * [`Runner`] executes a job in the background and records each run in `rust_task_run`
+//! * [`Runner`] executes a job in the background and records each run in `task_run`
 //!   (status, timing, JSON result).
-//! * [`run_scheduler`] checks `rust_periodic_task` every few seconds and starts jobs that are due.
+//! * [`run_scheduler`] checks `periodic_task` every few seconds and starts jobs that are due.
 //!   Schedules are edited from the admin page; claiming a due run is atomic in the database, so several
 //!   replicas never start the same scheduled run twice.
 //! * A job never overlaps itself in one process (Celery beat would queue a second run instead).
