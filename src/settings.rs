@@ -1,5 +1,5 @@
 //! Runtime settings. Variables shared with the old Django service keep their names and defaults
-//! (`tenant_resolver_service/settings.py`).
+//! (the old service's `settings.py`).
 
 use std::{env, fs, path::Path, time::Duration};
 
