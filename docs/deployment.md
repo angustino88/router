@@ -43,6 +43,14 @@ A user is routable once their backend publishes them, i.e. their account has an 
 (bind with `python manage.py bind_entra_identity` on the backend, or one sign-in there directly). Until then
 `resolve/user` answers `404 not_routed`.
 
+**Users in several departments.** By default a user claimed by more than one backend is a conflict:
+`resolve/user` answers `409 ambiguous_route` and the user cannot sign in until the assignment is fixed (backend
+spec CNS-6). With `ROUTING_USER_BACKEND_CHOICE=true`, the frontend then calls
+`POST /routing/resolve/user/choices` (same body), which lists every backend that claims the user, and the user
+picks one; the frontend remembers the pick for the next sign-in. Choosing grants nothing: each backend still
+authenticates and authorizes the user itself. Without the setting, `choices` answers like `resolve/user` (a
+one-item list, `404` or `409`). Agents never choose. Each offer is counted in `router_routing_choices_total`.
+
 Agents enroll and talk to their backend through the same prefix (`https://router/t/<prefix_key>`); the frontend's
 agent setup dialog uses it by default.
 
@@ -109,6 +117,7 @@ After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the con
 | `AAD_AUDIENCE` | yes | the frontend's client ID |
 | `AAD_JWKS_URL` | no | signing keys URL, instead of deriving it |
 | `HTTPS_PROXY` | no | outbound proxy for Microsoft endpoints only |
+| `ROUTING_USER_BACKEND_CHOICE` | no | `false` (default): a user claimed by several backends gets `409`. `true`: the user chooses (section 1) |
 | `CORS_ALLOWED_ORIGINS` | no | origins allowed to call the Router cross-origin (empty: same-origin use through the frontend's nginx) |
 | `ROUTING_SYNC_AUTH` | no | `static` (default) or `entra` |
 | `ROUTING_SYNC_TOKENS_DIR` | static | one token per backend: files `<dir>/<prefix_key>` or `<dir>/<backend_id>` |
@@ -207,7 +216,7 @@ curl -X POST http://localhost:8080/routing/resolve/agent \
 | 400 | `validation_failed` | missing, blank or unknown field; agent_id not a UUID |
 | 400 | `invalid_token` | the ID token is invalid or expired |
 | 404 | `not_routed` | no active backend claims the user or agent |
-| 409 | `ambiguous_route` | more than one active backend claims it |
+| 409 | `ambiguous_route` | more than one active backend claims it (users: unless `ROUTING_USER_BACKEND_CHOICE`, see `resolve/user/choices`) |
 | 415 | `unsupported_media_type` | the body is not JSON |
 
 ### 5.2 Admin (HTTP Basic)
@@ -270,7 +279,7 @@ Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_app
 | `503 admin_disabled` | `ADMIN_USERNAME` / `ADMIN_PASSWORD` missing | set them, recreate the container |
 | `400 invalid_token` on every sign-in | Microsoft unreachable (proxy/CA), wrong `AAD_AUDIENCE`, or expired token | log line `ID token rejected`; set `HTTPS_PROXY` / CA certificates |
 | `404 not_routed` | the user is not published by any backend (no Entra binding, or not synced yet) | "Sync" tab; bind the user on the backend |
-| `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend |
+| `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend, or let users choose (`ROUTING_USER_BACKEND_CHOICE=true`) |
 | CORS error in the browser | the frontend calls the Router from another origin | proxy through the frontend's nginx (`ROUTER_UPSTREAM`), or list the origin in `CORS_ALLOWED_ORIGINS` |
 | Sync `HTTP 401` / `403` | wrong token or Entra role | check the token file / hash or the role assignment |
 | Sync `reports backend_id "x", the registry expects "y"` | URL points at another backend, or wrong backend_id | fix it on the admin page |

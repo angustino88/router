@@ -44,6 +44,11 @@ pub struct Settings {
     /// Directory shared with the nginx container: backend map, reload request, nginx status (`NGINX_MAP_DIR`).
     pub nginx_map_dir: String,
 
+    /// Users claimed by several backends may choose one (`ROUTING_USER_BACKEND_CHOICE`, default off):
+    /// `POST /routing/resolve/user/choices` then lists every backend that claims the user. Off, such a user is a
+    /// conflict that resolves to nothing (backend spec CNS-6). Agents never choose.
+    pub user_backend_choice: bool,
+
     /// Admin account for /admin/ and /admin/api/*. Both must be set, otherwise admin is disabled.
     pub admin_username: Option<String>,
     pub admin_password: Option<String>,
@@ -165,6 +170,8 @@ impl Settings {
 
             sync_enabled: parse_bool("SYNC_ENABLED", true)?,
             sync_check_interval: Duration::from_secs(parse("SYNC_CHECK_INTERVAL", 3600u64)?),
+
+            user_backend_choice: parse_bool("ROUTING_USER_BACKEND_CHOICE", false)?,
 
             nginx_map_dir: var("NGINX_MAP_DIR").unwrap_or_else(|| "/nginx-map".into()),
 

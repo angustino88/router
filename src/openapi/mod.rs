@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use crate::{
     admin::API as ADMIN,
     db::{backends::BackendView, claims::Route},
-    routing::{RESOLVE_AGENT_PATH, RESOLVE_USER_PATH},
+    routing::{RESOLVE_AGENT_PATH, RESOLVE_USER_CHOICES_PATH, RESOLVE_USER_PATH},
 };
 
 // ------------------------------------------------------------------ errors
@@ -334,6 +334,20 @@ fn operations() -> Result<Vec<Op>> {
         )?,
         op(
             "post",
+            RESOLVE_USER_CHOICES_PATH,
+            "resolveUserChoices",
+            "Backends a user may choose (ROUTING_USER_BACKEND_CHOICE; otherwise at most one)",
+            ok_list::<Route>("ResolvedUserChoices")?,
+            &[
+                ("validation_failed", 400),
+                ("not_routed", 404),
+                ("ambiguous_route", 409),
+                ("unsupported_media_type", 415),
+            ],
+            |b| b.request::<ResolveUserRequest>(),
+        )?,
+        op(
+            "post",
             RESOLVE_AGENT_PATH,
             "resolveAgent",
             "Backend of an agent",
@@ -542,8 +556,9 @@ mod tests {
     use super::*;
     use crate::db::jobs::Schedule;
 
-    const ROUTES: [(&str, &str); 20] = [
+    const ROUTES: [(&str, &str); 21] = [
         ("post", "/routing/resolve/user"),
+        ("post", "/routing/resolve/user/choices"),
         ("post", "/routing/resolve/agent"),
         ("get", "/admin/api/session"),
         ("get", "/admin/api/backends"),

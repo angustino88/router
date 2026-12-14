@@ -42,7 +42,7 @@ Success bodies are `{"data": ...}` (plus `"meta"` where documented); errors are
 
 | Area | Endpoints | Access |
 |---|---|---|
-| Routing | `POST /routing/resolve/user`, `POST /routing/resolve/agent` | public |
+| Routing | `POST /routing/resolve/user`, `POST /routing/resolve/user/choices`, `POST /routing/resolve/agent` | public |
 | Admin | `/admin/api/session`, `backends`, `backends/{id}`, `backends/{id}/users`, `backends/{id}/agents`, `nginx`, `nginx/reload`, `jobs`, `jobs/{name}`, `jobs/{name}/run`, `runs`, `runs/{id}`, `sync`, `sync/conflicts` | admin (HTTP Basic) |
 | Documents | `GET /openapi.json` | admin |
 | Operations | `GET /healthz`, `GET /readyz`, `GET /metrics` | `/metrics` on the internal network only |

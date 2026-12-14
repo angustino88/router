@@ -19,6 +19,7 @@ fn registry() -> &'static Mutex<BTreeMap<(&'static str, String), u64>> {
 /// Help text of every counter, in exposition order.
 const COUNTERS: &[(&str, &str)] = &[
     ("router_routing_requests_total", "Routing API requests by entity and outcome."),
+    ("router_routing_choices_total", "Users offered a choice of backends (ROUTING_USER_BACKEND_CHOICE)."),
     ("router_sync_pages_applied_total", "Change pages applied from the backends' streams."),
     ("router_sync_resyncs_total", "Full resyncs (snapshot + replay) of a stream."),
     ("router_sync_errors_total", "Failed sync requests or applications, by entity."),

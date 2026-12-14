@@ -54,6 +54,7 @@ pub async fn serve(s: Settings, pool: PgPool) -> Result<()> {
         maps,
         sync_enabled: s.sync_enabled,
         sync_allow_insecure_upstream: s.sync_allow_insecure_upstream,
+        user_backend_choice: s.user_backend_choice,
         leadership: leadership.clone(),
     });
 
