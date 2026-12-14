@@ -2,8 +2,8 @@
 
 ## 1. How the parts work together
 
-LabMango has a **frontend**, one **backend** per department, and, when there is more than one backend, the
-**Router**. The frontend chooses with `VITE_API_MODE`:
+LabMango has a **frontend**, one **backend** per workspace (a workspace can hold several departments), and,
+when there is more than one backend, the **Router**. The frontend chooses with `VITE_API_MODE`:
 
 | Mode | Frontend settings | Requests |
 |---|---|---|
@@ -43,11 +43,11 @@ A user is routable once their backend publishes them, i.e. their account has an 
 (bind with `python manage.py bind_entra_identity` on the backend, or one sign-in there directly). Until then
 `resolve/user` answers `404 not_routed`.
 
-**Users in several departments.** By default a user claimed by more than one backend is a conflict:
+**Users in several workspaces.** By default a user claimed by more than one backend is a conflict:
 `resolve/user` answers `409 ambiguous_route` and the user cannot sign in until the assignment is fixed (backend
 spec CNS-6). With `ROUTING_USER_BACKEND_CHOICE=true`, the frontend then calls
 `POST /routing/resolve/user/choices` (same body), which lists every backend that claims the user, and the user
-picks one; the frontend remembers the pick for the next sign-in. Choosing grants nothing: each backend still
+picks one on the frontend's "Select a workspace" screen; the frontend remembers the pick for the next sign-in. Choosing grants nothing: each backend still
 authenticates and authorizes the user itself. Without the setting, `choices` answers like `resolve/user` (a
 one-item list, `404` or `409`). Agents never choose. Each offer is counted in `router_routing_choices_total`.
 
@@ -62,7 +62,7 @@ agent setup dialog uses it by default.
 | Router | `AAD_TENANT_ID`, `AAD_AUDIENCE` | the frontend's `VITE_TENANT_ID` and `VITE_CLIENT_ID` |
 | Router | `CORS_ALLOWED_ORIGINS` | only when the browser calls the Router from another origin (normally the frontend's nginx proxies it, same origin) |
 | Router | sync credential | section 3.1 |
-| Router admin page | one backend per department | name, URL (`https://backend-a:8443`), backend_id (= its `BACKEND_ID`) |
+| Router admin page | one backend per workspace | name, URL (`https://backend-a:8443`), backend_id (= its `BACKEND_ID`) |
 | Each backend | `BACKEND_ID` | its logical id, e.g. `dept_a` |
 | Each backend | `ROUTING_SYNC_STATIC_TOKEN_HASHES` (static) or `ROUTING_SYNC_AUDIENCE` (Entra) | section 3.1 |
 | Each backend | `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_CORS_ALLOWED_ORIGINS` | the frontend origin |

@@ -15,7 +15,7 @@ RUN touch src/main.rs && cargo build --release --locked --bin labmango-router
 FROM debian:bookworm-slim
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="labmango-router" \
-      org.opencontainers.image.description="LabMango Router: routes users and agents to their department backend" \
+      org.opencontainers.image.description="LabMango Router: routes users and agents to their workspace backend" \
       org.opencontainers.image.version="${VERSION}"
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates \

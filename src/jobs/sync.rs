@@ -1,4 +1,4 @@
-//! Routing sync with the department backends (their private `/internal/*` API).
+//! Routing sync with the workspace backends (their private `/internal/*` API).
 //!
 //! Two streams per backend, `users` and `agents`. Each claim is only a key:
 //!

@@ -7,7 +7,7 @@ name = "labmango-router"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
-description = "LabMango Router: routes users and agents to their department backend"
+description = "LabMango Router: routes users and agents to their workspace backend"
 publish = false
 
 [[bin]]

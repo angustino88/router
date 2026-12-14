@@ -912,7 +912,7 @@
     }
   },
   "info": {
-    "description": "Routes users and agents to their department backend. The routing endpoints are public; the admin API needs the admin account (HTTP Basic). Responses use {\"data\": ...} and {\"error\": {\"code\", \"message\", \"details\", \"request_id\"}}; every response carries X-Request-ID.",
+    "description": "Routes users and agents to their workspace backend. The routing endpoints are public; the admin API needs the admin account (HTTP Basic). Responses use {\"data\": ...} and {\"error\": {\"code\", \"message\", \"details\", \"request_id\"}}; every response carries X-Request-ID.",
     "title": "LabMango Router",
     "version": "0.2.0"
   },

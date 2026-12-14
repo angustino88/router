@@ -1,4 +1,4 @@
-//! LabMango Router: routes users and agents to their department backend.
+//! LabMango Router: routes users and agents to their workspace backend.
 //!
 //! Source layout (one folder per feature):
 //!
@@ -41,7 +41,7 @@ use crate::{jobs::sync::Task, settings::Settings};
 #[command(
     name = "labmango-router",
     version,
-    about = "LabMango Router: routes users and agents to their department backend"
+    about = "LabMango Router: routes users and agents to their workspace backend"
 )]
 struct Cli {
     #[command(subcommand)]

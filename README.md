@@ -1,6 +1,6 @@
 # LabMango Router
 
-Routes users and agents to the backend of their department when LabMango runs **several department backends**
+Routes users and agents to the backend of their workspace when LabMango runs **several workspace backends**
 behind one frontend.
 
 - `POST /routing/resolve/user` (Microsoft ID token) and `POST /routing/resolve/agent` (agent UUID) return the
@@ -23,7 +23,7 @@ flowchart LR
     RT --> DB[("PostgreSQL")]
 ```
 
-A single-department deployment does not need the Router: the frontend runs with `VITE_API_MODE=direct`.
+A single-workspace deployment does not need the Router: the frontend runs with `VITE_API_MODE=direct`.
 
 ## Quick start
 

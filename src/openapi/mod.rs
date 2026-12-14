@@ -542,7 +542,7 @@ pub fn document() -> Result<Value> {
     }
     let mut value = doc.to_value();
     value["info"]["description"] = json!(
-        "Routes users and agents to their department backend. The routing endpoints are public; the admin API \
+        "Routes users and agents to their workspace backend. The routing endpoints are public; the admin API \
          needs the admin account (HTTP Basic). Responses use {\"data\": ...} and \
          {\"error\": {\"code\", \"message\", \"details\", \"request_id\"}}; every response carries X-Request-ID."
     );

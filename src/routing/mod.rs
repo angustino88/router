@@ -9,7 +9,7 @@
 //! Errors: `400 validation_failed | invalid_token`, `404 not_routed`, `409 ambiguous_route`.
 //!
 //! A key claimed by more than one active backend is a conflict (backend routing spec CNS-6): it resolves to
-//! nothing and is logged, so nobody is silently sent to one of two departments. With
+//! nothing and is logged, so nobody is silently sent to one of two workspaces. With
 //! `ROUTING_USER_BACKEND_CHOICE=true` a **user** in that situation is offered the list instead and chooses
 //! (the frontend asks `choices` after a `409`). The choice grants nothing: each backend still authenticates
 //! and authorizes the user itself (spec P1). Agents never choose.
@@ -189,10 +189,10 @@ mod tests {
         let e = user_choices(vec![route("a"), route("b")], false).unwrap_err();
         assert_eq!((e.status, e.code), (StatusCode::CONFLICT, "ambiguous_route"));
         let mut b = route("b");
-        b.name = "Alpha lab".into();
+        b.name = "Alpha workspace".into();
         let v = body(user_choices(vec![route("z"), b], true)).await;
         let names: Vec<&str> = v["data"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["Alpha lab", "z"]);
+        assert_eq!(names, ["Alpha workspace", "z"]);
         assert_eq!(v["data"][0]["prefix"], "/t/b");
     }
 }
