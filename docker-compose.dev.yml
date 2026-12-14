@@ -30,6 +30,8 @@ services:
       LISTEN_ADDR: 0.0.0.0:8000
       NGINX_MAP_DIR: /nginx-map
       NGINX_INTERNAL_BASE_URL: http://nginx:8080
+      # Local backends are registered as http://host.docker.internal:<port>.
+      SYNC_ALLOW_INSECURE_UPSTREAM: "true"
     volumes:
       - nginx_map:/nginx-map
       # Per-backend sync tokens (ROUTING_SYNC_TOKENS_DIR=/run/secrets/sync-tokens):

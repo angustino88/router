@@ -111,9 +111,13 @@ After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the con
 | `HTTPS_PROXY` | no | outbound proxy for Microsoft endpoints only |
 | `CORS_ALLOWED_ORIGINS` | no | origins allowed to call the Router cross-origin (empty: same-origin use through the frontend's nginx) |
 | `ROUTING_SYNC_AUTH` | no | `static` (default) or `entra` |
-| `ROUTING_SYNC_TOKEN` / `_FILE` | static | one token for every backend |
 | `ROUTING_SYNC_TOKENS_DIR` | static | one token per backend: files `<dir>/<prefix_key>` or `<dir>/<backend_id>` |
-| `ROUTING_SYNC_ENTRA_TENANT_ID`, `ROUTING_SYNC_CLIENT_ID`, `ROUTING_SYNC_CLIENT_SECRET` / `_FILE` | entra | the Router's Entra app |
+| `ROUTING_SYNC_TOKEN` / `_FILE` | static | one token for every backend without a file; refused unless `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` |
+| `ROUTING_SYNC_ALLOW_SHARED_TOKEN` | no | `false` (default); `true` only for a single backend or development (backend spec AUTH-2) |
+| `ROUTING_SYNC_ENTRA_TENANT_ID`, `ROUTING_SYNC_CLIENT_ID` | entra | the Router's Entra app |
+| `ROUTING_SYNC_CLIENT_CERTIFICATE_FILE` + `ROUTING_SYNC_CLIENT_KEY_FILE` | entra | certificate credential (preferred): PEM certificate and PEM RSA key |
+| `ROUTING_SYNC_CLIENT_SECRET` / `_FILE` | entra | client secret, when no certificate is configured |
+| `SYNC_ALLOW_INSECURE_UPSTREAM` | no | `false` (default): the sync credential is only sent to `https://` backends. `true` in development only |
 | `ROUTING_SYNC_SCOPE_TEMPLATE` | no | default `api://labmango-{backend_id}/.default` |
 | `SYNC_LONGPOLL_WAIT` | no | long-poll wait, 0..30 s (default 30) |
 | `BACKEND_SYNC_CONNECT_TIMEOUT`, `BACKEND_SYNC_READ_TIMEOUT` | no | 5 s / 60 s; read ≥ wait + 10 s |
@@ -136,10 +140,21 @@ python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdig
 
 Rotation: add the new hash on the backend, replace the file, remove the old hash.
 
+A single `ROUTING_SYNC_TOKEN` for every backend lets any backend replay it against the others, so the Router
+refuses to start with it unless `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` (one backend, or development).
+
 **Entra application token.** Per backend, an API app `api://labmango-<backend_id>` with the application role
 `Routing.Sync.Read`, assigned to the Router's app. Set `ROUTING_SYNC_AUTH=entra` and the `ROUTING_SYNC_*`
-client variables, and the backend_id of every backend on the admin page. Tokens are cached until five minutes
-before they expire and renewed after a `401`.
+client variables, and the backend_id of every backend on the admin page. Tokens are cached per backend until
+five minutes before they expire and renewed after a `401`. Prefer a certificate
+(`ROUTING_SYNC_CLIENT_CERTIFICATE_FILE` + `ROUTING_SYNC_CLIENT_KEY_FILE`, uploaded to the Router's app
+registration) over a client secret: the Router then sends a signed client assertion (`x5t#S256` header) and the
+private key never leaves it.
+
+**Where the credential is sent.** Whatever the method, the Router sends the sync credential only to a backend with
+a registered backend_id (checked against its `/internal/info`) and an `https://` URL. A backend that does not
+qualify is not synced, and the admin page's nginx section lists why. `SYNC_ALLOW_INSECURE_UPSTREAM=true` lifts
+the `https://` rule for development (the dev compose file sets it).
 
 ## 4. Admin page (`/admin/`)
 

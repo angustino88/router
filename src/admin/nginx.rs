@@ -13,7 +13,7 @@ use super::auth::guarded;
 use crate::{
     db::backends::all_backends,
     http::api::{data, ApiError},
-    jobs::write_nginx_map_recorded,
+    jobs::{credentials::check_destination, write_nginx_map_recorded},
     state::AppState,
 };
 
@@ -32,6 +32,11 @@ pub async fn status(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                 )
             })
             .collect();
+        for b in backends.iter().filter(|b| b.is_active) {
+            if let Err(e) = check_destination(b, s.sync_allow_insecure_upstream) {
+                problems.push(format!("Backend \"{}\" is not synced: {e}.", b.name));
+            }
+        }
         let mut expected: Vec<(String, String)> = backends
             .iter()
             .filter(|b| b.is_active && !b.upstream_url.is_empty())

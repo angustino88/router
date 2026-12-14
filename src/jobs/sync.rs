@@ -42,7 +42,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use super::credentials::SyncCredentials;
+use super::credentials::{check_destination, SyncCredentials};
 
 use crate::{
     db::{
@@ -346,6 +346,7 @@ pub struct Syncer {
     base_url: String,
     host_header: String,
     wait: u64,
+    allow_insecure_upstream: bool,
 }
 
 impl Syncer {
@@ -363,7 +364,12 @@ impl Syncer {
         if let Some(w) = credentials.startup_warning() {
             tracing::warn!("{w}");
         }
-        tracing::debug!(method = credentials.method(), "routing sync credentials");
+        tracing::info!(method = credentials.method(), "routing sync credentials");
+        if s.sync_allow_insecure_upstream {
+            tracing::warn!(
+                "SYNC_ALLOW_INSECURE_UPSTREAM is on: the sync credential is sent to http:// backends unencrypted"
+            );
+        }
         Ok(Syncer {
             pool,
             http,
@@ -371,6 +377,7 @@ impl Syncer {
             base_url: s.nginx_internal_base_url.clone(),
             host_header: s.nginx_internal_host_header.clone(),
             wait: s.sync_longpoll_wait,
+            allow_insecure_upstream: s.sync_allow_insecure_upstream,
         })
     }
 
@@ -390,6 +397,7 @@ impl Syncer {
         let fail = |kind: ErrorKind, cause: String| {
             task.err_kind(kind, format!("{endpoint} on {}: {cause}", backend.prefix_key))
         };
+        check_destination(backend, self.allow_insecure_upstream).map_err(|e| fail(ErrorKind::Other, e))?;
         let mut retried = false;
         let resp = loop {
             let token = self.credentials.bearer(backend).await.map_err(|e| fail(ErrorKind::Other, e))?;
