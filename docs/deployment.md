@@ -2,8 +2,8 @@
 
 ## 1. How the parts work together
 
-LabMango has a **frontend**, one **backend** per department, and, when there is more than one backend, the
-**Router**. The frontend chooses with `VITE_API_MODE`:
+LabMango has a **frontend**, one **backend** per workspace (a workspace can hold several departments), and,
+when there is more than one backend, the **Router**. The frontend chooses with `VITE_API_MODE`:
 
 | Mode | Frontend settings | Requests |
 |---|---|---|
@@ -43,6 +43,14 @@ A user is routable once their backend publishes them, i.e. their account has an 
 (bind with `python manage.py bind_entra_identity` on the backend, or one sign-in there directly). Until then
 `resolve/user` answers `404 not_routed`.
 
+**Users in several workspaces.** By default a user claimed by more than one backend is a conflict:
+`resolve/user` answers `409 ambiguous_route` and the user cannot sign in until the assignment is fixed (backend
+spec CNS-6). With `ROUTING_USER_BACKEND_CHOICE=true`, the frontend then calls
+`POST /routing/resolve/user/choices` (same body), which lists every backend that claims the user, and the user
+picks one on the frontend's "Select a workspace" screen; the frontend remembers the pick for the next sign-in. Choosing grants nothing: each backend still
+authenticates and authorizes the user itself. Without the setting, `choices` answers like `resolve/user` (a
+one-item list, `404` or `409`). Agents never choose. Each offer is counted in `router_routing_choices_total`.
+
 Agents enroll and talk to their backend through the same prefix (`https://router/t/<prefix_key>`); the frontend's
 agent setup dialog uses it by default.
 
@@ -54,7 +62,7 @@ agent setup dialog uses it by default.
 | Router | `AAD_TENANT_ID`, `AAD_AUDIENCE` | the frontend's `VITE_TENANT_ID` and `VITE_CLIENT_ID` |
 | Router | `CORS_ALLOWED_ORIGINS` | only when the browser calls the Router from another origin (normally the frontend's nginx proxies it, same origin) |
 | Router | sync credential | section 3.1 |
-| Router admin page | one backend per department | name, URL (`https://backend-a:8443`), backend_id (= its `BACKEND_ID`) |
+| Router admin page | one backend per workspace | name, URL (`https://backend-a:8443`), backend_id (= its `BACKEND_ID`) |
 | Each backend | `BACKEND_ID` | its logical id, e.g. `dept_a` |
 | Each backend | `ROUTING_SYNC_STATIC_TOKEN_HASHES` (static) or `ROUTING_SYNC_AUDIENCE` (Entra) | section 3.1 |
 | Each backend | `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_CORS_ALLOWED_ORIGINS` | the frontend origin |
@@ -109,11 +117,16 @@ After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the con
 | `AAD_AUDIENCE` | yes | the frontend's client ID |
 | `AAD_JWKS_URL` | no | signing keys URL, instead of deriving it |
 | `HTTPS_PROXY` | no | outbound proxy for Microsoft endpoints only |
+| `ROUTING_USER_BACKEND_CHOICE` | no | `false` (default): a user claimed by several backends gets `409`. `true`: the user chooses (section 1) |
 | `CORS_ALLOWED_ORIGINS` | no | origins allowed to call the Router cross-origin (empty: same-origin use through the frontend's nginx) |
 | `ROUTING_SYNC_AUTH` | no | `static` (default) or `entra` |
-| `ROUTING_SYNC_TOKEN` / `_FILE` | static | one token for every backend |
 | `ROUTING_SYNC_TOKENS_DIR` | static | one token per backend: files `<dir>/<prefix_key>` or `<dir>/<backend_id>` |
-| `ROUTING_SYNC_ENTRA_TENANT_ID`, `ROUTING_SYNC_CLIENT_ID`, `ROUTING_SYNC_CLIENT_SECRET` / `_FILE` | entra | the Router's Entra app |
+| `ROUTING_SYNC_TOKEN` / `_FILE` | static | one token for every backend without a file; refused unless `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` |
+| `ROUTING_SYNC_ALLOW_SHARED_TOKEN` | no | `false` (default); `true` only for a single backend or development (backend spec AUTH-2) |
+| `ROUTING_SYNC_ENTRA_TENANT_ID`, `ROUTING_SYNC_CLIENT_ID` | entra | the Router's Entra app |
+| `ROUTING_SYNC_CLIENT_CERTIFICATE_FILE` + `ROUTING_SYNC_CLIENT_KEY_FILE` | entra | certificate credential (preferred): PEM certificate and PEM RSA key |
+| `ROUTING_SYNC_CLIENT_SECRET` / `_FILE` | entra | client secret, when no certificate is configured |
+| `SYNC_ALLOW_INSECURE_UPSTREAM` | no | `false` (default): the sync credential is only sent to `https://` backends. `true` in development only |
 | `ROUTING_SYNC_SCOPE_TEMPLATE` | no | default `api://labmango-{backend_id}/.default` |
 | `SYNC_LONGPOLL_WAIT` | no | long-poll wait, 0..30 s (default 30) |
 | `BACKEND_SYNC_CONNECT_TIMEOUT`, `BACKEND_SYNC_READ_TIMEOUT` | no | 5 s / 60 s; read ≥ wait + 10 s |
@@ -136,10 +149,21 @@ python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdig
 
 Rotation: add the new hash on the backend, replace the file, remove the old hash.
 
+A single `ROUTING_SYNC_TOKEN` for every backend lets any backend replay it against the others, so the Router
+refuses to start with it unless `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` (one backend, or development).
+
 **Entra application token.** Per backend, an API app `api://labmango-<backend_id>` with the application role
 `Routing.Sync.Read`, assigned to the Router's app. Set `ROUTING_SYNC_AUTH=entra` and the `ROUTING_SYNC_*`
-client variables, and the backend_id of every backend on the admin page. Tokens are cached until five minutes
-before they expire and renewed after a `401`.
+client variables, and the backend_id of every backend on the admin page. Tokens are cached per backend until
+five minutes before they expire and renewed after a `401`. Prefer a certificate
+(`ROUTING_SYNC_CLIENT_CERTIFICATE_FILE` + `ROUTING_SYNC_CLIENT_KEY_FILE`, uploaded to the Router's app
+registration) over a client secret: the Router then sends a signed client assertion (`x5t#S256` header) and the
+private key never leaves it.
+
+**Where the credential is sent.** Whatever the method, the Router sends the sync credential only to a backend with
+a registered backend_id (checked against its `/internal/info`) and an `https://` URL. A backend that does not
+qualify is not synced, and the admin page's nginx section lists why. `SYNC_ALLOW_INSECURE_UPSTREAM=true` lifts
+the `https://` rule for development (the dev compose file sets it).
 
 ## 4. Admin page (`/admin/`)
 
@@ -192,7 +216,7 @@ curl -X POST http://localhost:8080/routing/resolve/agent \
 | 400 | `validation_failed` | missing, blank or unknown field; agent_id not a UUID |
 | 400 | `invalid_token` | the ID token is invalid or expired |
 | 404 | `not_routed` | no active backend claims the user or agent |
-| 409 | `ambiguous_route` | more than one active backend claims it |
+| 409 | `ambiguous_route` | more than one active backend claims it (users: unless `ROUTING_USER_BACKEND_CHOICE`, see `resolve/user/choices`) |
 | 415 | `unsupported_media_type` | the body is not JSON |
 
 ### 5.2 Admin (HTTP Basic)
@@ -255,7 +279,7 @@ Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_app
 | `503 admin_disabled` | `ADMIN_USERNAME` / `ADMIN_PASSWORD` missing | set them, recreate the container |
 | `400 invalid_token` on every sign-in | Microsoft unreachable (proxy/CA), wrong `AAD_AUDIENCE`, or expired token | log line `ID token rejected`; set `HTTPS_PROXY` / CA certificates |
 | `404 not_routed` | the user is not published by any backend (no Entra binding, or not synced yet) | "Sync" tab; bind the user on the backend |
-| `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend |
+| `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend, or let users choose (`ROUTING_USER_BACKEND_CHOICE=true`) |
 | CORS error in the browser | the frontend calls the Router from another origin | proxy through the frontend's nginx (`ROUTER_UPSTREAM`), or list the origin in `CORS_ALLOWED_ORIGINS` |
 | Sync `HTTP 401` / `403` | wrong token or Entra role | check the token file / hash or the role assignment |
 | Sync `reports backend_id "x", the registry expects "y"` | URL points at another backend, or wrong backend_id | fix it on the admin page |

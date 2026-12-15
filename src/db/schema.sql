@@ -1,6 +1,6 @@
 -- Router schema. Applied at every start-up, so every statement is idempotent.
 
--- Registry: one row per department backend.
+-- Registry: one row per workspace backend.
 CREATE TABLE IF NOT EXISTS backend (
     id            bigint       GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     -- Public path prefix: requests to /t/<prefix_key>/... are proxied to upstream_url. Generated, immutable.

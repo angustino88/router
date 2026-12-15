@@ -688,6 +688,20 @@
         ],
         "type": "object"
       },
+      "ResolvedUserChoicesClaimsRouteListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/Route"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
       "ResolvedUserClaimsRouteDetailResponse": {
         "properties": {
           "data": {
@@ -898,7 +912,7 @@
     }
   },
   "info": {
-    "description": "Routes users and agents to their department backend. The routing endpoints are public; the admin API needs the admin account (HTTP Basic). Responses use {\"data\": ...} and {\"error\": {\"code\", \"message\", \"details\", \"request_id\"}}; every response carries X-Request-ID.",
+    "description": "Routes users and agents to their workspace backend. The routing endpoints are public; the admin API needs the admin account (HTTP Basic). Responses use {\"data\": ...} and {\"error\": {\"code\", \"message\", \"details\", \"request_id\"}}; every response carries X-Request-ID.",
     "title": "LabMango Router",
     "version": "0.2.0"
   },
@@ -2220,6 +2234,77 @@
           }
         },
         "summary": "Backend of a user (Microsoft ID token)",
+        "tags": [
+          "routing"
+        ]
+      }
+    },
+    "/routing/resolve/user/choices": {
+      "post": {
+        "operationId": "resolveUserChoices",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolvedUserChoicesClaimsRouteListResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          }
+        },
+        "summary": "Backends a user may choose (ROUTING_USER_BACKEND_CHOICE; otherwise at most one)",
         "tags": [
           "routing"
         ]

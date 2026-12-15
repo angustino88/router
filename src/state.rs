@@ -20,6 +20,10 @@ pub struct AppState {
     pub maps: Arc<NginxMaps>,
     /// `SYNC_ENABLED`: the scheduler and the stream sync run (on the leader replica).
     pub sync_enabled: bool,
+    /// `ROUTING_USER_BACKEND_CHOICE`: users claimed by several backends may choose one.
+    pub user_backend_choice: bool,
+    /// `SYNC_ALLOW_INSECURE_UPSTREAM`: the sync credential may be sent to `http://` backends.
+    pub sync_allow_insecure_upstream: bool,
     /// Whether this replica currently holds the sync leadership.
     pub leadership: Arc<Leadership>,
 }
