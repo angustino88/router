@@ -1,5 +1,9 @@
 //! Field parsing for admin request bodies (JSON or form), with DRF-style error bodies.
 
+// Handlers return `Result<_, Response>` so an error is already the HTTP reply (common axum style).
+// `Response` is large, but these run once per request, so boxing it would add noise for no gain.
+#![allow(clippy::result_large_err)]
+
 use axum::{http::StatusCode, response::Response};
 use serde_json::{Map, Value};
 

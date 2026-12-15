@@ -38,10 +38,7 @@ pub async fn all_backends(pool: &PgPool) -> Result<Vec<Backend>, sqlx::Error> {
 }
 
 pub async fn prefix_key_exists(pool: &PgPool, key: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM backend WHERE prefix_key = $1)")
-        .bind(key)
-        .fetch_one(pool)
-        .await
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM backend WHERE prefix_key = $1)").bind(key).fetch_one(pool).await
 }
 
 pub async fn insert_backend(
@@ -189,18 +186,11 @@ pub struct DeleteCounts {
 /// Deletes the backend and its user/agent mappings (Django `on_delete=CASCADE`).
 pub async fn delete(pool: &PgPool, id: i64) -> Result<DeleteCounts, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let users = sqlx::query("DELETE FROM user_route WHERE backend_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    let agents = sqlx::query("DELETE FROM agent_route WHERE backend_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    let backend =
-        sqlx::query("DELETE FROM backend WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected();
+    let users =
+        sqlx::query("DELETE FROM user_route WHERE backend_id = $1").bind(id).execute(&mut *tx).await?.rows_affected();
+    let agents =
+        sqlx::query("DELETE FROM agent_route WHERE backend_id = $1").bind(id).execute(&mut *tx).await?.rows_affected();
+    let backend = sqlx::query("DELETE FROM backend WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected();
     if backend == 0 {
         tx.rollback().await?;
         return Ok(DeleteCounts { backend: 0, users: 0, agents: 0 });
@@ -211,9 +201,11 @@ pub async fn delete(pool: &PgPool, id: i64) -> Result<DeleteCounts, sqlx::Error>
 
 /// `(prefix_key, upstream_url)` of active backends that have a URL: the content of the generated nginx map.
 pub async fn routed_backends(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT prefix_key, upstream_url FROM backend WHERE is_active AND upstream_url <> '' ORDER BY prefix_key")
-        .fetch_all(pool)
-        .await
+    sqlx::query_as(
+        "SELECT prefix_key, upstream_url FROM backend WHERE is_active AND upstream_url <> '' ORDER BY prefix_key",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn backend_prefix_key(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {

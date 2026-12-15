@@ -17,10 +17,7 @@ pub fn default_code_value(code: &str) -> String {
     // Step 1 (Python: re.sub(r"([a-z0-9])([A-Z])", r"\1_\2")): split camelCase.
     let mut spaced = String::with_capacity(code.len() + 4);
     for (i, &c) in chars.iter().enumerate() {
-        if i > 0
-            && c.is_ascii_uppercase()
-            && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit())
-        {
+        if i > 0 && c.is_ascii_uppercase() && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit()) {
             spaced.push('_');
         }
         spaced.push(c);

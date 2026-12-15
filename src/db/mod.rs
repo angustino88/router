@@ -84,11 +84,9 @@ pub(crate) async fn test_pool() -> Option<PgPool> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
     let pool = PgPool::connect(&url).await.expect("connect TEST_DATABASE_URL");
     migrate(&pool).await.unwrap();
-    sqlx::raw_sql(
-        "TRUNCATE sync_cursor, user_route, agent_route, backend, task_run RESTART IDENTITY CASCADE",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::raw_sql("TRUNCATE sync_cursor, user_route, agent_route, backend, task_run RESTART IDENTITY CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
     Some(pool)
 }

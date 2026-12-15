@@ -105,10 +105,6 @@ impl Task {
         }
     }
 
-    pub fn from_name(name: &str) -> Option<Task> {
-        Task::ALL.into_iter().find(|t| t.name() == name)
-    }
-
     pub fn kind(self) -> Kind {
         match self {
             Task::Users => Kind::Users,

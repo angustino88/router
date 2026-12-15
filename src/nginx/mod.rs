@@ -241,10 +241,7 @@ mod tests {
 
     #[test]
     fn url_rules() {
-        assert_eq!(
-            normalize_url(" HTTPS://ROUTER.Example.com:8443/ ").unwrap(),
-            "https://router.example.com:8443"
-        );
+        assert_eq!(normalize_url(" HTTPS://ROUTER.Example.com:8443/ ").unwrap(), "https://router.example.com:8443");
         assert_eq!(normalize_url("http://10.0.0.5:8001").unwrap(), "http://10.0.0.5:8001");
         assert_eq!(normalize_url("https://backend.internal").unwrap(), "https://backend.internal");
         // Default ports are dropped by the URL parser: http://x:80 == http://x

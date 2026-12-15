@@ -1,6 +1,10 @@
 //! Request parsing and error bodies with the same shapes as Django REST Framework, so clients of the
 //! old Django service see identical responses: `{"detail": "..."}` or `{"<field>": ["..."]}`.
 
+// Handlers return `Result<_, Response>` so an error is already the HTTP reply (common axum style).
+// `Response` is large, but these run once per request, so boxing it would add noise for no gain.
+#![allow(clippy::result_large_err)]
+
 use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
