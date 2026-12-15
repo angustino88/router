@@ -1,8 +1,20 @@
 /target/
-target/
 /.cargo/
+# Configuration with real values: only the template .env.example is in git
 .env
+.env.*
+!.env.example
 .deploy-*/
-ssl_certificates/
-secrets/
+# Certificates and keys (HTTPS of nginx, company CAs): only the README is in git
+deploy/ssl_certifactes/*
+!deploy/ssl_certifactes/README.md
+# Real nginx configuration of each server (template: nginx.prd.conf.example)
+deploy/nginx/production/nginx.prd.conf
+# Any key or certificate file, wherever it is put
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
 *.tmp
+secrets/

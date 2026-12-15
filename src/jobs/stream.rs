@@ -7,11 +7,7 @@
 //! * loops on `GET /internal/changes/{entity}?since=<version>&epoch=<epoch>&wait=30` and applies every page
 //!   together with its cursor (pages with `has_more` are fetched right away);
 //! * on `mode: "reset"`: full resync;
-//! * on errors: retries with exponential backoff and jitter, keeping the last saved cursor;
-//! * while the backend does not advertise the stream (spec PUB-9): checks again every
-//!   [`NOT_ADVERTISED_RETRY`] without logging it as an error.
-//!
-//! The supervisor runs only on the leader replica (see [`super::leader`]).
+//! * on errors: retries with exponential backoff and jitter, keeping the last saved cursor.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -23,16 +19,15 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::sync::{ErrorKind, PollOutcome, SyncError, Syncer, Task};
+use super::sync::{PollOutcome, SyncError, Syncer, Task};
 use crate::db::{
     backends::{self as backend_db, Backend},
-    claims,
+    mappings,
 };
 
 const BACKEND_REFRESH: Duration = Duration::from_secs(15);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
-const NOT_ADVERTISED_RETRY: Duration = Duration::from_secs(60);
 
 type WorkerKey = (i64, Task);
 
@@ -40,7 +35,6 @@ struct Worker {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
     prefix_key: String,
-    backend_id: String,
 }
 
 /// Supervises the long-poll workers until `cancel` fires.
@@ -54,9 +48,7 @@ pub async fn run_streams(pool: PgPool, syncer: Arc<Syncer>, cancel: Cancellation
                 // Stop workers of backends that were deactivated, deleted or renamed, and restart finished ones.
                 workers.retain(|key, w| {
                     let still_valid = wanted.contains(key)
-                        && backends
-                            .iter()
-                            .any(|b| b.id == key.0 && b.prefix_key == w.prefix_key && b.backend_id == w.backend_id)
+                        && backends.iter().any(|b| b.id == key.0 && b.prefix_key == w.prefix_key)
                         && !w.handle.is_finished();
                     if !still_valid {
                         w.cancel.cancel();
@@ -68,12 +60,7 @@ pub async fn run_streams(pool: PgPool, syncer: Arc<Syncer>, cancel: Cancellation
                         workers.entry((backend.id, task)).or_insert_with(|| {
                             let token = cancel.child_token();
                             let handle = tokio::spawn(worker(syncer.clone(), backend.clone(), task, token.clone()));
-                            Worker {
-                                cancel: token,
-                                handle,
-                                prefix_key: backend.prefix_key.clone(),
-                                backend_id: backend.backend_id.clone(),
-                            }
+                            Worker { cancel: token, handle, prefix_key: backend.prefix_key.clone() }
                         });
                     }
                 }
@@ -96,33 +83,14 @@ async fn worker(syncer: Arc<Syncer>, backend: Backend, task: Task, cancel: Cance
     let entity = task.entity();
     tracing::info!(backend = %backend.prefix_key, entity, "stream worker started");
     let mut backoff = BACKOFF_MIN;
-    let mut waiting_for_stream = false;
     loop {
         let outcome = tokio::select! {
             _ = cancel.cancelled() => break,
             r = step(&syncer, &backend, task) => r,
         };
         match outcome {
-            Ok(()) => {
-                backoff = BACKOFF_MIN;
-                if waiting_for_stream {
-                    tracing::info!(backend = %backend.prefix_key, entity, "stream is now advertised");
-                    waiting_for_stream = false;
-                }
-            }
-            Err(e) if e.kind == ErrorKind::NotAdvertised => {
-                if !waiting_for_stream {
-                    tracing::info!(backend = %backend.prefix_key, entity, "stream not advertised by the backend yet; checking every minute");
-                    waiting_for_stream = true;
-                }
-                backoff = BACKOFF_MIN;
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(NOT_ADVERTISED_RETRY) => {}
-                }
-            }
+            Ok(()) => backoff = BACKOFF_MIN,
             Err(e) => {
-                crate::metrics::inc("router_sync_errors_total", &[("entity", entity)]);
                 tracing::warn!(backend = %backend.prefix_key, entity, retry_in_ms = backoff.as_millis() as u64, "stream sync error: {e}");
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -137,17 +105,16 @@ async fn worker(syncer: Arc<Syncer>, backend: Backend, task: Task, cancel: Cance
 
 /// One round: resync without a cursor, else one long-poll (and a resync when the backend asks for it).
 async fn step(syncer: &Syncer, backend: &Backend, task: Task) -> Result<(), SyncError> {
-    let Some(cursor) = claims::get_cursor(&syncer.pool, backend.id, task.kind()).await? else {
+    let Some(cursor) = mappings::get_cursor(&syncer.pool, backend.id, task.kind()).await? else {
         syncer.resync(backend, task).await?;
         return Ok(());
     };
     match syncer.poll_once(backend, task, &cursor).await? {
         PollOutcome::Idle | PollOutcome::Stale => {}
         PollOutcome::Applied { counts, to, has_more } => {
-            crate::metrics::inc("router_sync_pages_applied_total", &[("entity", task.entity())]);
             tracing::info!(
                 backend = %backend.prefix_key, entity = task.entity(), version = to.version, has_more,
-                added = counts.added, removed = counts.removed,
+                created = counts.created, updated = counts.updated, deactivated = counts.deactivated,
                 "stream changes applied"
             );
         }

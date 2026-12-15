@@ -1,33 +1,35 @@
-# syntax=docker/dockerfile:1
-# LabMango Router image:  docker build -t labmango-router .
-
+# Router image. Build from the repository root:  docker build -t router .
 FROM rust:1.91-bookworm AS build
 WORKDIR /app
-# Dependency layer: rebuilt only when the manifests or the lock file change.
+# Dependency layer, cached until Cargo.toml / Cargo.lock change.
+# Not --locked on the first build: Cargo.lock still lists crates that are no longer used and is pruned.
+# Commit the updated Cargo.lock afterwards; --locked can then be added back.
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
-RUN mkdir src && echo 'fn main() {}' > src/main.rs \
-    && cargo build --release --locked --bin labmango-router \
-    && rm -rf src
+COPY api-contracts-rs ./api-contracts-rs
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release && rm -rf src
 COPY src ./src
-RUN touch src/main.rs && cargo build --release --locked --bin labmango-router
+RUN touch src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="labmango-router" \
-      org.opencontainers.image.description="LabMango Router: routes users and agents to their workspace backend" \
-      org.opencontainers.image.version="${VERSION}"
-RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates \
+RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-# Extra CA certificates (corporate TLS inspection, Microsoft endpoints): every deploy/certs/*.crt.
-COPY deploy/certs/ /usr/local/share/ca-certificates/
-RUN update-ca-certificates \
-    && mkdir -p /nginx-map && chown 65532:65532 /nginx-map
-COPY --from=build /app/target/release/labmango-router /usr/local/bin/labmango-router
+# Company CA certificates (corporate TLS inspection, Microsoft JWKS): the files named in CA_CERTIFICATES
+# (space separated, from .env through the compose file), read from deploy/ssl_certifactes/ (not in git).
+# The folder is only mounted during this step, so nothing else of it ends up in the image.
+# Empty CA_CERTIFICATES: the image trusts the public CAs only.
+ARG CA_CERTIFICATES=""
+RUN --mount=type=bind,source=deploy/ssl_certifactes,target=/tmp/certs \
+    for c in $CA_CERTIFICATES; do \
+        case "$c" in */*|.*) echo "CA_CERTIFICATES: $c must be a file name of deploy/ssl_certifactes/" >&2; exit 1 ;; esac; \
+        [ -f "/tmp/certs/$c" ] || { echo "CA_CERTIFICATES: deploy/ssl_certifactes/$c not found" >&2; exit 1; }; \
+        cp "/tmp/certs/$c" "/usr/local/share/ca-certificates/${c%.*}.crt"; \
+    done; \
+    update-ca-certificates
+# Shared with the nginx container (generated map, reload requests). A new Docker volume copies this ownership.
+RUN mkdir -p /nginx-admin && chown 65532:65532 /nginx-admin
+COPY --from=build /app/target/release/router /usr/local/bin/router
 USER 65532:65532
 EXPOSE 8000
-STOPSIGNAL SIGTERM
-HEALTHCHECK --interval=10s --timeout=4s --start-period=20s --retries=3 CMD ["labmango-router", "healthcheck"]
-ENTRYPOINT ["labmango-router"]
+HEALTHCHECK --interval=10s --timeout=4s --start-period=20s --retries=3 CMD ["router", "healthcheck"]
+ENTRYPOINT ["router"]
 CMD ["serve"]

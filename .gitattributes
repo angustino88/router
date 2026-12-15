@@ -1,0 +1,6 @@
+# Files run or read inside Linux containers must keep LF line endings, also on Windows checkouts
+# (core.autocrlf=true turns them into CRLF and breaks sh: "set: illegal option -").
+* text=auto eol=lf
+*.crt binary
+*.pem binary
+*.key binary

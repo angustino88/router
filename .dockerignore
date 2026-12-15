@@ -1,13 +1,18 @@
-**/target/
+target/
 .git/
-.github/
 .cargo/
 .env
 .env.*
+# Only the CA certificates may reach the build (see the Dockerfile); never the keys
+deploy/ssl_certifactes/*
+!deploy/ssl_certifactes/*.crt
+!deploy/ssl_certifactes/README.md
+*.key
+*.pem
+*.csr
+*.p12
+*.pfx
+.deploy-*
 docs/
 deploy/nginx/
 secrets/
-ssl_certificates/
-docker-compose*.yml
-Makefile
-openapi/
