@@ -56,8 +56,8 @@ Success bodies are `{"data": ...}` (plus `"meta"` where documented); errors are
 | `openapi/openapi.json` | generated OpenAPI document (`make openapi`; CI checks it is current) |
 | `deploy/nginx/` | `dev.conf`, `prod.conf`, shared `snippets/`, and `entrypoint.sh` (runs nginx, reloads on map changes) |
 | `deploy/certs/` | extra CA certificates (`*.crt`) |
-| `docker-compose.dev.yml` | development stack: Router, nginx, PostgreSQL |
-| `docker-compose.prod.yml` | production stack: Router, nginx (HTTPS); PostgreSQL is external |
+| `docker-compose.dev.yml` | development stack: Router, nginx, PostgreSQL 18 |
+| `docker-compose.prod.yml` | production stack: Router, nginx (HTTPS); PostgreSQL 18 is external |
 | `docs/deployment.md` | configuration, deployment and operations |
 
 ## Development

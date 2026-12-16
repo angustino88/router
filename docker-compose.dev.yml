@@ -7,13 +7,15 @@ name: labmango-router-dev
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-router}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-router}
       POSTGRES_DB: ${POSTGRES_DB:-router}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18 images keep the data in /var/lib/postgresql/18/docker: mount the parent directory.
+      # A volume created by PostgreSQL 16 does not start with 18: see docs/deployment.md, "PostgreSQL".
+      - pgdata:/var/lib/postgresql
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     healthcheck:

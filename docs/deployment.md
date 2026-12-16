@@ -78,7 +78,7 @@ Requirements: Docker Engine and Docker Compose v2.
 
 ```bash
 cp .env.example .env
-make dev-up            # Router, nginx and PostgreSQL
+make dev-up            # Router, nginx and PostgreSQL 18
 make dev-logs
 ```
 
@@ -105,6 +105,65 @@ all replicas serve the API.
 The production stack runs the Router with a read-only filesystem, no Linux capabilities, resource limits, log
 rotation and JSON logs; nginx starts once the Router is healthy.
 
+### PostgreSQL
+
+Production uses an external PostgreSQL server (managed service or a dedicated host with backups and
+point-in-time recovery); the production stack runs no database. Development (`docker-compose.dev.yml`) and CI use
+the `postgres:18-alpine` image. Keep production on the same major version, 18, so that the tests run against what
+production runs. The schema (`src/db/schema.sql`) uses no extension and nothing specific to a version.
+
+Requirements of the external server:
+
+- **TLS.** Add `sslmode=require` to `DATABASE_URL`, or `sslmode=verify-full&sslrootcert=/path/to/ca.pem` to also
+  check the server certificate. Without it the Router falls back to an unencrypted connection when the server
+  offers no TLS.
+- **Password.** The role uses `scram-sha-256`. PostgreSQL 18 deprecates MD5 passwords: if the role still has one,
+  set it again (`ALTER ROLE router PASSWORD '...'` with `password_encryption = scram-sha-256`).
+- **Rights.** The Router creates its tables at start-up, so its role needs `CREATE` on its schema. Since
+  PostgreSQL 15, `public` does not grant it to everyone: make the role owner of the database
+  (`CREATE DATABASE router OWNER router`) or of the schema.
+- **Direct connection or session pooling.** The leader election holds a session advisory lock on one connection.
+  Through PgBouncer or RDS Proxy in transaction mode, two replicas could both become leader: connect directly, or
+  use session mode.
+- **Connections.** Each replica opens up to `DB_MAX_CONNECTIONS` (default 20) plus one for the leader lock. The
+  server must allow replicas × 21.
+
+The leader checks its lock connection every 5 seconds. When the network to the database fails or the database
+fails over, the former leader can keep syncing for a few seconds, and stop within 15 more, while another replica
+already holds the lock. Each sync page is applied together with its stream cursor in one transaction, and a
+cursor that moved meanwhile is re-read, so the overlap does not corrupt the claims; a scheduled job can run twice.
+A single replica avoids it.
+
+#### Upgrading the production server from 16 to 18
+
+The Router needs no change; the upgrade is a database operation:
+
+1. Take a backup (`pg_dump -Fc`) and rehearse the upgrade on a copy.
+2. `make prod-down` (or `docker compose -f docker-compose.prod.yml stop router`) so nothing writes during the
+   upgrade.
+3. Upgrade with `pg_upgrade` (or the managed service's major-version upgrade), or restore the dump into a new
+   PostgreSQL 18 server and point `DATABASE_URL` at it.
+4. Run `ANALYZE` on the database: `pg_upgrade` does not carry the planner statistics over.
+5. Reset an MD5 password if there is one (above), then `make prod-up` and check `GET /readyz` and the "Sync" tab.
+
+The Router only holds routing state that the backends publish: when the database is lost, an empty database is
+refilled by a full resync (`labmango-router resync users` and `agents`). The admin settings (backends, job
+schedules) are not republished: back them up with the database.
+
+#### Upgrading a development database
+
+PostgreSQL 18 does not start on a data directory created by 16, and the image keeps its data in a new path.
+A development volume from before the upgrade has to be recreated; this deletes the local data:
+
+```bash
+make dev-down
+docker volume rm labmango-router-dev_pgdata
+make dev-up
+```
+
+Then register the local backends again on `/admin/`. To keep the data, run `pg_dumpall` against the old container
+before, and restore it into the new one with `psql`.
+
 ## 3. Configuration (`.env`)
 
 After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the containers are recreated).
@@ -112,7 +171,7 @@ After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the con
 | Variable | Required | Meaning |
 |---|---|---|
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | for admin | admin account; without both the admin answers `503 admin_disabled` |
-| `DATABASE_URL` | yes | `postgres://user:pass@host:5432/db` (dev: built by the compose file) |
+| `DATABASE_URL` | yes | `postgres://user:pass@host:5432/db?sslmode=require` (dev: built by the compose file); see "PostgreSQL" in section 2 |
 | `AAD_TENANT_ID` | yes | Entra tenant of the users (the signing keys URL is derived from it) |
 | `AAD_AUDIENCE` | yes | the frontend's client ID |
 | `AAD_JWKS_URL` | no | signing keys URL, instead of deriving it |
@@ -288,6 +347,7 @@ Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_app
 | "Nginx" tab: no status | nginx does not run `entrypoint.sh` or does not share the `nginx_map` volume | check the compose file |
 | "Nginx" tab: ● ERROR | broken configuration; nginx keeps the previous one | read the error on the tab, fix, Reload |
 | Log `database not ready` | PostgreSQL not reachable | retried for about a minute; check `DATABASE_URL` |
+| Development `postgres` container exits: data directory initialized by PostgreSQL 16 | volume from before the upgrade to 18 | recreate the volume (section 2, "Upgrading a development database") |
 
 ## 8. Security
 
