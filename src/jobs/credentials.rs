@@ -45,7 +45,8 @@ pub fn check_destination(backend: &Backend, allow_insecure_upstream: bool) -> Re
     if backend.upstream_url.starts_with("http://") && !allow_insecure_upstream {
         return Err(format!(
             "backend {} is registered with plain http://: the sync credential would cross the network unencrypted \
-             (AUTH-4). Register its https:// URL, or set SYNC_ALLOW_INSECURE_UPSTREAM=true in development",
+             (AUTH-4). Register its https:// URL, or set SYNC_ALLOW_INSECURE_UPSTREAM=true in development or when \
+             every http:// backend runs on the Router's own server",
             backend.prefix_key
         ));
     }

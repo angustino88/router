@@ -66,7 +66,14 @@ agent setup dialog uses it by default.
 | Each backend | `BACKEND_ID` | its logical id, e.g. `workspace_a` |
 | Each backend | `ROUTING_SYNC_STATIC_TOKEN_HASHES` (static) or `ROUTING_SYNC_AUDIENCE` (Entra) | section 3.1 |
 | Each backend | `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_CORS_ALLOWED_ORIGINS` | the frontend origin |
-| Each backend | `ALLOWED_HOSTS` | the host of its URL as registered on the Router |
+| Each backend | `DJANGO_ALLOWED_HOSTS` (development: `ALLOWED_HOSTS`) | the host of its URL as registered on the Router, plus the frontend host if the frontend's nginx sends `X-Forwarded-Host` (the Router's nginx passes it on and the backend reads it, `USE_X_FORWARDED_HOST`) |
+
+CSRF (backend login, token refresh and logout): the frontend gets the token from `GET /t/<prefix_key>/api/csrf-token`
+and sends it as `X-CSRFToken`; the Router's nginx forwards the header, the `Origin` and the cookies, and rescopes
+the backend's cookies to `/t/<prefix_key>/`. The backend accepts the request when the browser's origin is in its
+`DJANGO_CSRF_TRUSTED_ORIGINS`. The frontend's nginx must reach the Router over `https://` in production: the
+Router's nginx sets `X-Forwarded-Proto` from its own listener, and over plain HTTP the backend would redirect to
+HTTPS.
 
 The backend is never configured with anything about the Router (backend spec AUTH-11).
 
@@ -82,9 +89,13 @@ make dev-up            # Router, nginx and PostgreSQL 18
 make dev-logs
 ```
 
-http://localhost:8080/admin/ (admin account from `.env`). For a full local stack, run two backends on the host
-(e.g. ports 8001 and 8002, `BACKEND_ID=workspace_a` / `workspace_b`, `ALLOWED_HOSTS` containing `host.docker.internal`),
-register them as `http://host.docker.internal:8001` and `:8002`, and start the frontend with
+http://localhost:8080/admin/ (admin account from `.env`). For a full local stack, run the backends on the host.
+The backend's development stack (its `docker-compose.dev.yml`) serves on port 8000 and its
+`.envs/.local/.django.example` already lists `host.docker.internal` in `ALLOWED_HOSTS`; register it as
+`http://host.docker.internal:8000` with backend_id = its `BACKEND_ID` (e.g. `workspace_a`), and put the SHA-256 of
+`ROUTING_SYNC_TOKEN` in its `ROUTING_SYNC_STATIC_TOKEN_HASHES` (section 3.1); one token shared by the
+backends also needs `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` in the Router's `.env`. A second workspace backend runs
+with `python manage.py` / `uvicorn` on another port (e.g. 8001, `BACKEND_ID=workspace_b`). Start the frontend with
 `VITE_API_MODE=router` and `DEV_PROXY_TARGET=http://localhost:8080` (`npm run dev`), or its Docker nginx with
 `ROUTER_UPSTREAM=http://host.docker.internal:8080` (the frontend's `docs/deployment.md`).
 
@@ -104,6 +115,61 @@ all replicas serve the API.
 
 The production stack runs the Router with a read-only filesystem, no Linux capabilities, resource limits, log
 rotation and JSON logs; nginx starts once the Router is healthy.
+
+### Ports when a backend runs on the same machine
+
+The Router never publishes port 8000: `router:8000` is reachable only inside its Docker network, through its
+nginx. A backend on the same host can keep port 8000 (development) or `UVICORN_PORT` (production).
+
+| | Router stack | Backend stack |
+|---|---|---|
+| Development | nginx `8080` (`HOST_PORT`), PostgreSQL `127.0.0.1:5433` (`POSTGRES_PORT`) | Django/Uvicorn `8000`, PostgreSQL `127.0.0.1:5432`, Redis `127.0.0.1:6379` |
+| Production | nginx `443` and `80` (`ROUTER_HTTPS_PORT`, `ROUTER_HTTP_PORT`); no database | Uvicorn `UVICORN_PORT` (`9001`), optional nginx `8081`/`8443` (host networking); Redis `127.0.0.1:REDIS_PORT`, optional PostgreSQL `127.0.0.1:POSTGRES_PORT` |
+
+None of these overlap. Do not give the backend's optional nginx ports 80 or 443 on a Router server: the backend's
+nginx is meant for a backend without the Router.
+
+### Frontend on the same server
+
+The frontend's production nginx also publishes ports 80 and 443, so on a shared server the Router's nginx must
+publish other ports, set in the Router's `.env`:
+
+```bash
+ROUTER_HTTPS_PORT=9443
+ROUTER_HTTP_PORT=9080
+```
+
+and the frontend points at it with `ROUTER_UPSTREAM=https://host.docker.internal:9443` (its default,
+`https://host.docker.internal:443`, would reach the frontend's own nginx). Browsers only use the frontend's
+origin; the Router's ports need to be reachable from the frontend's container, not from outside: let the
+firewall refuse them from other machines. The port-80 redirect of `prod.conf` sends to port 443, so with these
+settings use `https://<host>:9443/admin/` for the admin page.
+
+### Backend on the same server
+
+The backend's production stack uses host networking. The Router's nginx runs in a Docker network, and the
+production compose file maps `host.docker.internal` to the host, as development does. To route a backend on the
+same server:
+
+1. Register it on `/admin/` as `http://host.docker.internal:<UVICORN_PORT>` (e.g. `:9001`) with its backend_id.
+   The traffic goes over the host's Docker bridge and never leaves the server.
+2. On the backend (`.django`): add `host.docker.internal` to `DJANGO_ALLOWED_HOSTS` (nginx sends the registered
+   host as `Host`), keep `UVICORN_HOST=0.0.0.0` (the requests arrive on a Docker bridge address, not 127.0.0.1),
+   and add the subnet of the Router's network to `FORWARDED_ALLOW_IPS` so that `X-Forwarded-*` is trusted
+   (`docker network inspect labmango-router_default -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'`; keep
+   `127.0.0.1` in the list if the backend's own nginx is used too). Docker picks that subnet when it creates the
+   network: check it again after the network is recreated (`make prod-down`), and update this setting and the
+   firewall rule of step 5 if it changed.
+3. Keep the backend's `DJANGO_SECURE_SSL_REDIRECT=True`. The Router's internal sync listener calls it over plain
+   HTTP without `X-Forwarded-Proto` and does not follow redirects; the backend exempts `/internal/` from the
+   HTTPS redirect (`SECURE_REDIRECT_EXEMPT` in its `config/settings/production.py`). A backend without that
+   exemption answers every sync request with `301`. Browser traffic arrives through the Router's HTTPS listener
+   with `X-Forwarded-Proto: https`.
+4. The sync credential is only sent to `https://` backends (section 3.1). For a plain-HTTP backend on the same
+   server, set `SYNC_ALLOW_INSECURE_UPSTREAM=true`. It applies to every `http://` backend, so set it only when
+   every `http://` backend in the registry is on this server; backends on other servers stay on `https://`.
+5. With `0.0.0.0` Uvicorn listens on every interface: let the firewall accept `UVICORN_PORT` only from the
+   Router's Docker subnet, and refuse it from outside the server.
 
 ### PostgreSQL
 
@@ -185,7 +251,7 @@ After a change: `docker compose -f docker-compose.<dev|prod>.yml up -d` (the con
 | `ROUTING_SYNC_ENTRA_TENANT_ID`, `ROUTING_SYNC_CLIENT_ID` | entra | the Router's Entra app |
 | `ROUTING_SYNC_CLIENT_CERTIFICATE_FILE` + `ROUTING_SYNC_CLIENT_KEY_FILE` | entra | certificate credential (preferred): PEM certificate and PEM RSA key |
 | `ROUTING_SYNC_CLIENT_SECRET` / `_FILE` | entra | client secret, when no certificate is configured |
-| `SYNC_ALLOW_INSECURE_UPSTREAM` | no | `false` (default): the sync credential is only sent to `https://` backends. `true` in development only |
+| `SYNC_ALLOW_INSECURE_UPSTREAM` | no | `false` (default): the sync credential is only sent to `https://` backends. `true` in development, or in production when every `http://` backend runs on this server (section 2, "Backend on the same server") |
 | `ROUTING_SYNC_SCOPE_TEMPLATE` | no | default `api://labmango-{backend_id}/.default` |
 | `SYNC_LONGPOLL_WAIT` | no | long-poll wait, 0..30 s (default 30) |
 | `BACKEND_SYNC_CONNECT_TIMEOUT`, `BACKEND_SYNC_READ_TIMEOUT` | no | 5 s / 60 s; read ≥ wait + 10 s |
@@ -222,7 +288,8 @@ private key never leaves it.
 **Where the credential is sent.** Whatever the method, the Router sends the sync credential only to a backend with
 a registered backend_id (checked against its `/internal/info`) and an `https://` URL. A backend that does not
 qualify is not synced, and the admin page's nginx section lists why. `SYNC_ALLOW_INSECURE_UPSTREAM=true` lifts
-the `https://` rule for development (the dev compose file sets it).
+the `https://` rule: in development (the dev compose file sets it), or for backends on the Router's own server
+(section 2, "Backend on the same server").
 
 ## 4. Admin page (`/admin/`)
 
@@ -341,6 +408,7 @@ Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_app
 | `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend, or let users choose (`ROUTING_USER_BACKEND_CHOICE=true`) |
 | CORS error in the browser | the frontend calls the Router from another origin | proxy through the frontend's nginx (`ROUTER_UPSTREAM`), or list the origin in `CORS_ALLOWED_ORIGINS` |
 | Sync `HTTP 401` / `403` | wrong token or Entra role | check the token file / hash or the role assignment |
+| Sync `HTTP 301` on an `http://` backend | the backend redirects `/internal/` to HTTPS | update the backend (it exempts `/internal/` from `DJANGO_SECURE_SSL_REDIRECT`) |
 | Sync `reports backend_id "x", the registry expects "y"` | URL points at another backend, or wrong backend_id | fix it on the admin page |
 | Sync `HTTP 404` without error code | backend not routed by nginx | "Nginx" tab: set its URL |
 | Log `stream not advertised by the backend yet` | the backend does not publish the stream yet | nothing to do; checked every minute |
