@@ -16,8 +16,8 @@ flowchart LR
     FE["Frontend (VITE_API_MODE=router)"] -->|"1. POST /routing/resolve/user"| NG["nginx"]
     FE -->|"2. /t/&lt;prefix&gt;/api/..."| NG
     NG --> RT["Router service"]
-    NG -->|"/t/&lt;prefix&gt;/..."| B1["Backend dept A"]
-    NG -->|"/t/&lt;prefix&gt;/..."| B2["Backend dept B"]
+    NG -->|"/t/&lt;prefix&gt;/..."| B1["Backend workspace A"]
+    NG -->|"/t/&lt;prefix&gt;/..."| B2["Backend workspace B"]
     RT -->|"GET /internal/* via nginx :8080"| B1
     RT -->|"GET /internal/* via nginx :8080"| B2
     RT --> DB[("PostgreSQL")]

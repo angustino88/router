@@ -201,7 +201,7 @@ mod tests {
             assert!(k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
             assert!(valid_prefix_key(&k));
         }
-        assert!(valid_prefix_key("dept_a-1"));
+        assert!(valid_prefix_key("workspace_a-1"));
         assert!(!valid_prefix_key(""));
         assert!(!valid_prefix_key("a b"));
         assert!(!valid_prefix_key("a;b"));
