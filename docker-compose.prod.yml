@@ -54,6 +54,10 @@ services:
       - ./deploy/certs:/etc/nginx/ca:ro
       - ./ssl_certificates:/etc/nginx/ssl:ro
       - nginx_map:/etc/nginx/router
+    # A backend on this same server is registered as http(s)://host.docker.internal:<port>
+    # (docs/deployment.md, "Backend on the same server").
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
       interval: 15s
