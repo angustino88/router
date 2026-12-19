@@ -162,9 +162,8 @@ same server:
    firewall rule of step 5 if it changed.
 3. Keep the backend's `DJANGO_SECURE_SSL_REDIRECT=True`. The Router's internal sync listener calls it over plain
    HTTP without `X-Forwarded-Proto` and does not follow redirects; the backend exempts `/internal/` from the
-   HTTPS redirect (`SECURE_REDIRECT_EXEMPT` in its `config/settings/production.py`). A backend without that
-   exemption answers every sync request with `301`. Browser traffic arrives through the Router's HTTPS listener
-   with `X-Forwarded-Proto: https`.
+   HTTPS redirect (`SECURE_REDIRECT_EXEMPT` in its `config/settings/production.py`).
+   Browser traffic arrives through the Router's HTTPS listener with `X-Forwarded-Proto: https`.
 4. The sync credential is only sent to `https://` backends (section 3.1). For a plain-HTTP backend on the same
    server, set `SYNC_ALLOW_INSECURE_UPSTREAM=true`. It applies to every `http://` backend, so set it only when
    every `http://` backend in the registry is on this server; backends on other servers stay on `https://`.
@@ -408,7 +407,6 @@ Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_app
 | `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend, or let users choose (`ROUTING_USER_BACKEND_CHOICE=true`) |
 | CORS error in the browser | the frontend calls the Router from another origin | proxy through the frontend's nginx (`ROUTER_UPSTREAM`), or list the origin in `CORS_ALLOWED_ORIGINS` |
 | Sync `HTTP 401` / `403` | wrong token or Entra role | check the token file / hash or the role assignment |
-| Sync `HTTP 301` on an `http://` backend | the backend redirects `/internal/` to HTTPS | update the backend (it exempts `/internal/` from `DJANGO_SECURE_SSL_REDIRECT`) |
 | Sync `reports backend_id "x", the registry expects "y"` | URL points at another backend, or wrong backend_id | fix it on the admin page |
 | Sync `HTTP 404` without error code | backend not routed by nginx | "Nginx" tab: set its URL |
 | Log `stream not advertised by the backend yet` | the backend does not publish the stream yet | nothing to do; checked every minute |
