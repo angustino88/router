@@ -92,10 +92,10 @@ make dev-logs
 http://localhost:8080/admin/ (admin account from `.env`). For a full local stack, run the backends on the host.
 The backend's development stack (its `docker-compose.dev.yml`) serves on port 8000 and its
 `.envs/.local/.django.example` already lists `host.docker.internal` in `ALLOWED_HOSTS`; register it as
-`http://host.docker.internal:8000` with backend_id = its `BACKEND_ID` (default `dept_a`), and put the SHA-256 of
+`http://host.docker.internal:8000` with backend_id = its `BACKEND_ID` (e.g. `workspace_a`), and put the SHA-256 of
 `ROUTING_SYNC_TOKEN` in its `ROUTING_SYNC_STATIC_TOKEN_HASHES` (section 3.1); one token shared by the
-backends also needs `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` in the Router's `.env`. A second backend runs with
-`python manage.py` / `uvicorn` on another port (e.g. 8001, `BACKEND_ID=dept_b`). Start the frontend with
+backends also needs `ROUTING_SYNC_ALLOW_SHARED_TOKEN=true` in the Router's `.env`. A second workspace backend runs
+with `python manage.py` / `uvicorn` on another port (e.g. 8001, `BACKEND_ID=workspace_b`). Start the frontend with
 `VITE_API_MODE=router` and `DEV_PROXY_TARGET=http://localhost:8080` (`npm run dev`), or its Docker nginx with
 `ROUTER_UPSTREAM=http://host.docker.internal:8080` (the frontend's `docs/deployment.md`).
 
