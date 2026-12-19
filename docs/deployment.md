@@ -16,12 +16,12 @@ sequenceDiagram
     participant MS as Microsoft Entra
     participant NG as Router nginx
     participant RT as Router service
-    participant BE as Backend (dept A)
+    participant BE as Backend (workspace A)
     FE->>MS: sign-in (MSAL)
     MS-->>FE: ID token
     FE->>NG: POST /routing/resolve/user {id_token}
     NG->>RT: POST /routing/resolve/user
-    RT-->>FE: {"data": {"backend_id": "dept_a", "name": "Dept A", "prefix": "/t/abc123"}}
+    RT-->>FE: {"data": {"backend_id": "workspace_a", "name": "Workspace A", "prefix": "/t/abc123"}}
     FE->>NG: /t/abc123/api/..., wss /t/abc123/ws/...
     NG->>BE: /api/..., /ws/... (prefix removed)
     loop always (leader replica)
@@ -63,7 +63,7 @@ agent setup dialog uses it by default.
 | Router | `CORS_ALLOWED_ORIGINS` | only when the browser calls the Router from another origin (normally the frontend's nginx proxies it, same origin) |
 | Router | sync credential | section 3.1 |
 | Router admin page | one backend per workspace | name, URL (`https://backend-a:8443`), backend_id (= its `BACKEND_ID`) |
-| Each backend | `BACKEND_ID` | its logical id, e.g. `dept_a` |
+| Each backend | `BACKEND_ID` | its logical id, e.g. `workspace_a` |
 | Each backend | `ROUTING_SYNC_STATIC_TOKEN_HASHES` (static) or `ROUTING_SYNC_AUDIENCE` (Entra) | section 3.1 |
 | Each backend | `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_CORS_ALLOWED_ORIGINS` | the frontend origin |
 | Each backend | `DJANGO_ALLOWED_HOSTS` (development: `ALLOWED_HOSTS`) | the host of its URL as registered on the Router, plus the frontend host if the frontend's nginx sends `X-Forwarded-Host` (the Router's nginx passes it on and the backend reads it, `USE_X_FORWARDED_HOST`) |
@@ -367,7 +367,7 @@ curl -X POST http://localhost:8080/routing/resolve/agent \
 
 ```bash
 curl -u admin:secret -X POST http://localhost:8080/admin/api/backends -H "Content-Type: application/json" \
-     -d '{"name": "Dept A", "upstream_url": "https://dept-a.example.com:8443", "backend_id": "dept_a"}'
+     -d '{"name": "Workspace A", "upstream_url": "https://workspace-a.example.com:8443", "backend_id": "workspace_a"}'
 curl -u admin:secret -X POST http://localhost:8080/admin/api/jobs/check_users_stream/run
 ```
 

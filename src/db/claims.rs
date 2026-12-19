@@ -287,8 +287,8 @@ mod tests {
     #[tokio::test]
     async fn snapshot_delta_lookup_and_conflicts() {
         let Some(pool) = test_pool().await else { return };
-        let a = create_backend(&pool, &new("Backend A", "dept_a"), Some("backend001")).await.unwrap();
-        let b = create_backend(&pool, &new("Backend B", "dept_b"), Some("backend002")).await.unwrap();
+        let a = create_backend(&pool, &new("Backend A", "workspace_a"), Some("backend001")).await.unwrap();
+        let b = create_backend(&pool, &new("Backend B", "workspace_b"), Some("backend002")).await.unwrap();
         update_backend(&pool, b, &BackendPatch { is_active: Some(false), ..Default::default() }).await.unwrap();
 
         let users = vec![KEY_A.to_string(), KEY_B.to_string()];
@@ -298,7 +298,8 @@ mod tests {
         assert_eq!(get_cursor(&pool, a, Kind::Users).await.unwrap(), Some(c("e1", 2)));
 
         // The inactive backend is neither routed nor a conflict.
-        let expected = Route { backend_id: "dept_a".into(), name: "Backend A".into(), prefix: "/t/backend001".into() };
+        let expected =
+            Route { backend_id: "workspace_a".into(), name: "Backend A".into(), prefix: "/t/backend001".into() };
         assert_eq!(routes_for(&pool, Kind::Users, KEY_A).await.unwrap(), vec![expected]);
         assert_eq!(conflicts(&pool, Kind::Users, 10).await.unwrap().0, 0);
         update_backend(&pool, b, &BackendPatch { is_active: Some(true), ..Default::default() }).await.unwrap();

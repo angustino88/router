@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn snapshot_page() {
         let p = parse_snapshot(&obj(json!({
-            "backend_id": "dept_a", "entity_type": "agents", "epoch": "e1", "head_version": 3,
+            "backend_id": "workspace_a", "entity_type": "agents", "epoch": "e1", "head_version": 3,
             "items": [{"key": "k1", "version": 1, "state": "active", "data": {}}],
             "next_after": "k1"
         })))
@@ -765,7 +765,7 @@ mod tests {
 
     #[test]
     fn info() {
-        let info = obj(json!({"backend_id": "dept_a", "entities": {"users": {"version": 2, "epoch": "e"}}}));
+        let info = obj(json!({"backend_id": "workspace_a", "entities": {"users": {"version": 2, "epoch": "e"}}}));
         assert_eq!(parse_info(&info, "users").unwrap(), ("e".to_string(), 2));
         assert!(parse_info(&info, "agents").is_err());
     }
@@ -791,11 +791,11 @@ mod tests {
 
     #[test]
     fn info_limits_and_identity() {
-        let info = obj(json!({"backend_id": "dept_a", "entities": {},
+        let info = obj(json!({"backend_id": "workspace_a", "entities": {},
             "limits": {"snapshot_max_limit": 200, "changes_max_limit": 100, "longpoll_max_wait_s": 10}}));
         assert_eq!(parse_limits(&info), Limits { snapshot_max: 200, changes_max: 100, longpoll_max_wait: 10 });
         assert_eq!(parse_limits(&obj(json!({}))), Limits::default());
-        assert_eq!(parse_backend_id(&info), Some("dept_a"));
+        assert_eq!(parse_backend_id(&info), Some("workspace_a"));
     }
 
     #[test]

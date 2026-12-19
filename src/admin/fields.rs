@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn ids_and_names() {
-        assert_eq!(backend_id(" dept_a ").unwrap(), "dept_a");
+        assert_eq!(backend_id(" workspace_a ").unwrap(), "workspace_a");
         assert!(backend_id("a b").is_err());
         assert!(backend_name("   ").is_err());
         assert_eq!(backend_name(" Lab A ").unwrap(), "Lab A");

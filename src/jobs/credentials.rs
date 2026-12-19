@@ -269,12 +269,12 @@ mod tests {
 
     #[test]
     fn credential_is_only_sent_to_identified_tls_backends() {
-        assert!(check_destination(&backend_at("abc", "dept_a", "https://a:8443"), false).is_ok());
+        assert!(check_destination(&backend_at("abc", "workspace_a", "https://a:8443"), false).is_ok());
         let err = check_destination(&backend_at("abc", "", "https://a:8443"), false).unwrap_err();
         assert!(err.contains("backend_id"), "{err}");
-        let err = check_destination(&backend_at("abc", "dept_a", "http://a:9001"), false).unwrap_err();
+        let err = check_destination(&backend_at("abc", "workspace_a", "http://a:9001"), false).unwrap_err();
         assert!(err.contains("SYNC_ALLOW_INSECURE_UPSTREAM"), "{err}");
-        assert!(check_destination(&backend_at("abc", "dept_a", "http://a:9001"), true).is_ok());
+        assert!(check_destination(&backend_at("abc", "workspace_a", "http://a:9001"), true).is_ok());
         // A backend id is required even in development.
         assert!(check_destination(&backend_at("abc", "", "http://a:9001"), true).is_err());
     }
@@ -284,13 +284,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("router-tokens-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("abc"), "per-prefix\n").unwrap();
-        std::fs::write(dir.join("dept_b"), "per-id").unwrap();
+        std::fs::write(dir.join("workspace_b"), "per-id").unwrap();
         let c = SyncCredentials::new(
             &SyncAuthSettings::Static { token: Some("shared".into()), tokens_dir: Some(dir.display().to_string()) },
             reqwest::Client::new(),
         );
         assert_eq!(c.bearer(&backend("abc", "")).await.unwrap().as_deref(), Some("per-prefix"));
-        assert_eq!(c.bearer(&backend("zzz", "dept_b")).await.unwrap().as_deref(), Some("per-id"));
+        assert_eq!(c.bearer(&backend("zzz", "workspace_b")).await.unwrap().as_deref(), Some("per-id"));
         assert_eq!(c.bearer(&backend("zzz", "")).await.unwrap().as_deref(), Some("shared"));
         assert!(!c.invalidate(&backend("abc", "")).await);
         let _ = std::fs::remove_dir_all(dir);
@@ -371,8 +371,8 @@ mod tests {
     async fn entra_tokens_are_cached_per_backend_and_renewed_after_invalidate() {
         let (url, bodies, count) = token_endpoint().await;
         let c = entra(EntraClientCredential::Secret("s3cret".into()), &url);
-        let a = backend("aaa", "dept_a");
-        let b = backend("bbb", "dept_b");
+        let a = backend("aaa", "workspace_a");
+        let b = backend("bbb", "workspace_b");
         assert_eq!(c.bearer(&a).await.unwrap().as_deref(), Some("tok-0"));
         assert_eq!(c.bearer(&a).await.unwrap().as_deref(), Some("tok-0"));
         assert_eq!(c.bearer(&b).await.unwrap().as_deref(), Some("tok-1"));
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(c.bearer(&a).await.unwrap().as_deref(), Some("tok-2"));
         assert_eq!(count.load(Ordering::SeqCst), 3);
         let first = form(&bodies.lock().unwrap()[0]);
-        assert_eq!(first["scope"], "api://labmango-dept_a/.default");
+        assert_eq!(first["scope"], "api://labmango-workspace_a/.default");
         assert_eq!(first["client_secret"], "s3cret");
     }
 
@@ -396,7 +396,7 @@ mod tests {
             &url,
         );
         assert_eq!(c.method(), "entra (certificate)");
-        c.bearer(&backend("aaa", "dept_a")).await.unwrap();
+        c.bearer(&backend("aaa", "workspace_a")).await.unwrap();
 
         let sent = form(&bodies.lock().unwrap()[0]);
         assert!(!sent.contains_key("client_secret"));
