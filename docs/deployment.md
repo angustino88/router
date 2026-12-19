@@ -66,7 +66,14 @@ agent setup dialog uses it by default.
 | Each backend | `BACKEND_ID` | its logical id, e.g. `dept_a` |
 | Each backend | `ROUTING_SYNC_STATIC_TOKEN_HASHES` (static) or `ROUTING_SYNC_AUDIENCE` (Entra) | section 3.1 |
 | Each backend | `DJANGO_CSRF_TRUSTED_ORIGINS`, `DJANGO_CORS_ALLOWED_ORIGINS` | the frontend origin |
-| Each backend | `ALLOWED_HOSTS` | the host of its URL as registered on the Router |
+| Each backend | `DJANGO_ALLOWED_HOSTS` (development: `ALLOWED_HOSTS`) | the host of its URL as registered on the Router, plus the frontend host if the frontend's nginx sends `X-Forwarded-Host` (the Router's nginx passes it on and the backend reads it, `USE_X_FORWARDED_HOST`) |
+
+CSRF (backend login, token refresh and logout): the frontend gets the token from `GET /t/<prefix_key>/api/csrf-token`
+and sends it as `X-CSRFToken`; the Router's nginx forwards the header, the `Origin` and the cookies, and rescopes
+the backend's cookies to `/t/<prefix_key>/`. The backend accepts the request when the browser's origin is in its
+`DJANGO_CSRF_TRUSTED_ORIGINS`. The frontend's nginx must reach the Router over `https://` in production: the
+Router's nginx sets `X-Forwarded-Proto` from its own listener, and over plain HTTP the backend would redirect to
+HTTPS.
 
 The backend is never configured with anything about the Router (backend spec AUTH-11).
 
@@ -137,11 +144,11 @@ same server:
    `127.0.0.1` in the list if the backend's own nginx is used too). Docker picks that subnet when it creates the
    network: check it again after the network is recreated (`make prod-down`), and update this setting and the
    firewall rule of step 5 if it changed.
-3. Also on the backend: `DJANGO_SECURE_SSL_REDIRECT=False`. The Router's internal sync listener calls the backend
-   over plain HTTP without `X-Forwarded-Proto`, and the Router does not follow redirects, so Django's HTTPS
-   redirect would answer every sync request with `301`. Browsers still only reach the backend through the
-   Router's HTTPS listener, which sends `X-Forwarded-Proto: https`, so secure cookies keep working; step 5 keeps
-   everything else out.
+3. Keep the backend's `DJANGO_SECURE_SSL_REDIRECT=True`. The Router's internal sync listener calls it over plain
+   HTTP without `X-Forwarded-Proto` and does not follow redirects; the backend exempts `/internal/` from the
+   HTTPS redirect (`SECURE_REDIRECT_EXEMPT` in its `config/settings/production.py`). A backend without that
+   exemption answers every sync request with `301`. Browser traffic arrives through the Router's HTTPS listener
+   with `X-Forwarded-Proto: https`.
 4. The sync credential is only sent to `https://` backends (section 3.1). For a plain-HTTP backend on the same
    server, set `SYNC_ALLOW_INSECURE_UPSTREAM=true`. It applies to every `http://` backend, so set it only when
    every `http://` backend in the registry is on this server; backends on other servers stay on `https://`.
@@ -385,6 +392,7 @@ Metrics: `router_routing_requests_total{entity,outcome}`, `router_sync_pages_app
 | `409 ambiguous_route` | the user is claimed by two backends | "Sync" tab → Conflicts; fix the assignment on a backend, or let users choose (`ROUTING_USER_BACKEND_CHOICE=true`) |
 | CORS error in the browser | the frontend calls the Router from another origin | proxy through the frontend's nginx (`ROUTER_UPSTREAM`), or list the origin in `CORS_ALLOWED_ORIGINS` |
 | Sync `HTTP 401` / `403` | wrong token or Entra role | check the token file / hash or the role assignment |
+| Sync `HTTP 301` on an `http://` backend | the backend redirects `/internal/` to HTTPS | update the backend (it exempts `/internal/` from `DJANGO_SECURE_SSL_REDIRECT`) |
 | Sync `reports backend_id "x", the registry expects "y"` | URL points at another backend, or wrong backend_id | fix it on the admin page |
 | Sync `HTTP 404` without error code | backend not routed by nginx | "Nginx" tab: set its URL |
 | Log `stream not advertised by the backend yet` | the backend does not publish the stream yet | nothing to do; checked every minute |
