@@ -31,7 +31,8 @@ pub struct Settings {
     /// How the Router authenticates to the backends' `/internal/*` API (`ROUTING_SYNC_AUTH`).
     pub sync_auth: SyncAuthSettings,
     /// Send the sync credential to backends registered with `http://` (`SYNC_ALLOW_INSECURE_UPSTREAM`,
-    /// default off). Development only: the credential would cross the network unencrypted (AUTH-4).
+    /// default off). Development, or production when every `http://` backend runs on the Router's own server: the
+    /// credential is unencrypted (AUTH-4) and must not cross the network.
     pub sync_allow_insecure_upstream: bool,
     /// Long-poll wait sent as `wait=` to `/internal/changes/{entity}` (`SYNC_LONGPOLL_WAIT`, 0..30 s).
     pub sync_longpoll_wait: u64,
