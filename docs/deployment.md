@@ -124,10 +124,26 @@ nginx. A backend on the same host can keep port 8000 (development) or `UVICORN_P
 | | Router stack | Backend stack |
 |---|---|---|
 | Development | nginx `8080` (`HOST_PORT`), PostgreSQL `127.0.0.1:5433` (`POSTGRES_PORT`) | Django/Uvicorn `8000`, PostgreSQL `127.0.0.1:5432`, Redis `127.0.0.1:6379` |
-| Production | nginx `80` and `443`; no database | Uvicorn `UVICORN_PORT` (`9001`), optional nginx `8081`/`8443` (host networking); Redis `127.0.0.1:REDIS_PORT`, optional PostgreSQL `127.0.0.1:POSTGRES_PORT` |
+| Production | nginx `443` and `80` (`ROUTER_HTTPS_PORT`, `ROUTER_HTTP_PORT`); no database | Uvicorn `UVICORN_PORT` (`9001`), optional nginx `8081`/`8443` (host networking); Redis `127.0.0.1:REDIS_PORT`, optional PostgreSQL `127.0.0.1:POSTGRES_PORT` |
 
 None of these overlap. Do not give the backend's optional nginx ports 80 or 443 on a Router server: the backend's
 nginx is meant for a backend without the Router.
+
+### Frontend on the same server
+
+The frontend's production nginx also publishes ports 80 and 443, so on a shared server the Router's nginx must
+publish other ports, set in the Router's `.env`:
+
+```bash
+ROUTER_HTTPS_PORT=9443
+ROUTER_HTTP_PORT=9080
+```
+
+and the frontend points at it with `ROUTER_UPSTREAM=https://host.docker.internal:9443` (its default,
+`https://host.docker.internal:443`, would reach the frontend's own nginx). Browsers only use the frontend's
+origin; the Router's ports need to be reachable from the frontend's container, not from outside: let the
+firewall refuse them from other machines. The port-80 redirect of `prod.conf` sends to port 443, so with these
+settings use `https://<host>:9443/admin/` for the admin page.
 
 ### Backend on the same server
 

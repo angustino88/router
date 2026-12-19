@@ -45,9 +45,11 @@ services:
     environment:
       # Only needed when the frontend calls the Router from another origin instead of through its own nginx.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+    # Host ports. Defaults 443/80; on a server that also runs the frontend's nginx (which takes 80/443), publish
+    # others, e.g. ROUTER_HTTPS_PORT=9443 ROUTER_HTTP_PORT=9080 (docs/deployment.md, "Frontend on the same server").
     ports:
-      - "443:443"
-      - "80:80"
+      - "${ROUTER_HTTPS_PORT:-443}:443"
+      - "${ROUTER_HTTP_PORT:-80}:80"
     volumes:
       - ./deploy/nginx:/etc/nginx/labmango:ro
       - ./deploy/nginx/prod.conf:/etc/nginx/conf.d/default.conf:ro
