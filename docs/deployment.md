@@ -310,7 +310,7 @@ the `https://` rule: in development (the dev compose file sets it), or for backe
 
 The continuous sync is not a job: the leader runs two long-poll loops per active backend (`users`, `agents`).
 Without a cursor a loop downloads `/internal/snapshot/{entity}` and replays `/internal/changes` from the first
-page's watermark; then it long-polls `/internal/changes/{entity}?since=&epoch=&wait=30` and applies every page
+page's watermark; then it long-polls `/internal/changes/{entity}?version_min=&epoch=&wait=30` (`version_min` is the stored version + 1) and applies every page
 with its cursor in one transaction. `mode: "reset"` triggers a resync. A stream the backend does not advertise
 yet is checked again every minute.
 

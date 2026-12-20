@@ -4,7 +4,7 @@
 //! that each active backend has a `users` and an `agents` worker. Each worker:
 //!
 //! * without a stored cursor: full resync (snapshot + replay), then
-//! * loops on `GET /internal/changes/{entity}?since=<version>&epoch=<epoch>&wait=30` and applies every page
+//! * loops on `GET /internal/changes/{entity}?version_min=<version + 1>&epoch=<epoch>&wait=30` and applies every page
 //!   together with its cursor (pages with `has_more` are fetched right away);
 //! * on `mode: "reset"`: full resync;
 //! * on errors: retries with exponential backoff and jitter, keeping the last saved cursor;
