@@ -12,7 +12,7 @@
 //! 1. [`Syncer::resync`]: download `/internal/snapshot/{entity}` page by page, replay
 //!    `/internal/changes/{entity}` from the first page's watermark, then publish the whole list and its
 //!    cursor `(epoch, version)` in one transaction.
-//! 2. [`Syncer::poll_once`]: long-poll `/internal/changes/{entity}?since=&epoch=&wait=30` and apply each
+//! 2. [`Syncer::poll_once`]: long-poll `/internal/changes/{entity}?version_min=&epoch=&wait=30` and apply each
 //!    page together with the new cursor. `mode: "reset"` means a full resync.
 //!
 //! The long-poll loops run in [`super::stream`]. The scheduled jobs (`check_*_stream`) are a safety net:
@@ -486,10 +486,7 @@ impl Syncer {
         wait: u64,
         limit: u32,
     ) -> Result<ChangesPage, SyncError> {
-        let mut query = vec![("since", since.to_string()), ("epoch", epoch.to_string()), ("limit", limit.to_string())];
-        if wait > 0 {
-            query.push(("wait", wait.to_string()));
-        }
+        let query = changes_query(since, epoch, wait, limit);
         let data = self.get(backend, &format!("internal/changes/{}", task.entity()), &query, task).await?;
         let page = parse_changes(&data).map_err(|m| task.err(m))?;
         // The backend answers another epoch with a reset; treat a mismatching delta the same way.
@@ -702,9 +699,47 @@ impl Syncer {
     }
 }
 
+/// Query for `/internal/changes/{entity}` after version `since`, the last one already applied.
+///
+/// The backend takes the first version to return as `version_min` (a number range, request standard QRY-5),
+/// so the router sends `since + 1`. It has no other name for this cursor.
+fn changes_query(since: u64, epoch: &str, wait: u64, limit: u32) -> Vec<(&'static str, String)> {
+    let mut query = vec![
+        ("version_min", since.saturating_add(1).to_string()),
+        ("epoch", epoch.to_string()),
+        ("limit", limit.to_string()),
+    ];
+    if wait > 0 {
+        query.push(("wait", wait.to_string()));
+    }
+    query
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_query_resumes_after_the_last_applied_version() {
+        let q = changes_query(41, "e1", 30, 500);
+        assert_eq!(
+            q,
+            vec![
+                ("version_min", "42".to_string()),
+                ("epoch", "e1".to_string()),
+                ("limit", "500".to_string()),
+                ("wait", "30".to_string()),
+            ]
+        );
+        assert!(q.iter().all(|(k, _)| *k != "since"));
+    }
+
+    #[test]
+    fn changes_query_from_the_start_asks_for_version_one_and_no_wait() {
+        let q = changes_query(0, "e1", 0, 10);
+        assert_eq!(q[0], ("version_min", "1".to_string()));
+        assert!(q.iter().all(|(k, _)| *k != "wait"));
+    }
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
