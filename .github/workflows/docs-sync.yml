@@ -1,0 +1,49 @@
+name: docs-sync
+
+# The Lab Mango docs site copies these files (sources.json in the docs repository).
+# Pull request: builds the site with this branch, so a broken link fails here.
+# After the merge: asks the docs repository to rebuild. Needs the secret DOCS_DISPATCH_TOKEN; without it the change
+# waits for the nightly build of the docs site.
+on:
+  pull_request:
+    paths:
+      - "README.md"
+      - "docs/**"
+      - ".github/workflows/docs-sync.yml"
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "docs/**"
+      - ".github/workflows/docs-sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs-site:
+    name: Docs site
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DOCS_REPO: ${{ vars.DOCS_REPO || format('{0}/lab-mango-docs', github.repository_owner) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DOCS_REPO }}
+          token: ${{ secrets.SOURCE_REPOS_READ_TOKEN || github.token }}
+          path: docs
+          persist-credentials: false
+
+      - uses: ./docs/.github/actions/docs-source
+        with:
+          source: router
+          docs-repo: ${{ env.DOCS_REPO }}
+          dispatch-token: ${{ secrets.DOCS_DISPATCH_TOKEN }}
+          read-token: ${{ secrets.SOURCE_REPOS_READ_TOKEN }}
