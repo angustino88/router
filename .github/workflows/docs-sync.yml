@@ -24,24 +24,25 @@ permissions:
 jobs:
   docs-site:
     name: Docs site
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.DOCS_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       DOCS_REPO: ${{ vars.DOCS_REPO || format('{0}/lab-mango-docs', github.repository_owner) }}
+    # Checked out in _docs/, which exists in no repository: a self-hosted runner keeps files between runs.
     steps:
       - uses: actions/checkout@v4
         with:
-          path: source
+          path: _docs/source
           persist-credentials: false
 
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.DOCS_REPO }}
           token: ${{ secrets.SOURCE_REPOS_READ_TOKEN || github.token }}
-          path: docs
+          path: _docs/site
           persist-credentials: false
 
-      - uses: ./docs/.github/actions/docs-source
+      - uses: ./_docs/site/.github/actions/docs-source
         with:
           source: router
           docs-repo: ${{ env.DOCS_REPO }}
